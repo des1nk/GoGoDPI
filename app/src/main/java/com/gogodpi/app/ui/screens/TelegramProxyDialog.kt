@@ -342,116 +342,149 @@ private fun ProxyParamRow(label: String, value: String, monospace: Boolean = fal
     }
 }
 
+private data class MtprotoProbeOutcome(
+    val ok: Boolean,
+    val resPqVerified: Boolean,
+    val pingMs: Long,
+    val error: String? = null
+)
+
+private fun parseSecretBytes(secretHex: String): ByteArray {
+    var rawHex = secretHex.trim()
+    if (rawHex.length == 34 && (rawHex.startsWith("dd") || rawHex.startsWith("ee"))) {
+        rawHex = rawHex.substring(2)
+    }
+    val secBytes = ByteArray(16)
+    try {
+        for (i in 0 until 16) {
+            secBytes[i] = rawHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    } catch (ignored: Exception) {}
+    return secBytes
+}
+
+private fun probeMtprotoDc(port: Int, secBytes: ByteArray, dcId: Int): MtprotoProbeOutcome {
+    val start = System.currentTimeMillis()
+    return try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), 1500)
+            socket.soTimeout = 5000
+
+            val rnd = ByteArray(64)
+            SecureRandom().nextBytes(rnd)
+            rnd[0] = (rnd[0].toInt() and 0x7f).toByte()
+            if (rnd[0] == 0xef.toByte()) rnd[0] = 0x11
+
+            val prekey = rnd.copyOfRange(8, 40)
+            val iv = rnd.copyOfRange(40, 56)
+
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(prekey)
+            md.update(secBytes)
+            val key = md.digest()
+
+            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+            // Use update() rather than doFinal() so the AES-CTR stream stays at byte 64 for subsequent frames.
+            val encrypted = cipher.update(rnd)
+
+            val tailPlain = byteArrayOf(
+                0xee.toByte(), 0xee.toByte(), 0xee.toByte(), 0xee.toByte(),
+                (dcId and 0xFF).toByte(), ((dcId ushr 8) and 0xFF).toByte(),
+                0x12.toByte(), 0x34.toByte()
+            )
+            for (i in 0 until 8) {
+                val keystreamByte = (encrypted[56 + i].toInt() xor rnd[56 + i].toInt()).toByte()
+                rnd[56 + i] = (tailPlain[i].toInt() xor keystreamByte.toInt()).toByte()
+            }
+
+            socket.getOutputStream().write(rnd)
+
+            val nonce = ByteArray(16)
+            SecureRandom().nextBytes(nonce)
+            val reqBody = ByteArray(40)
+            val msgId = (System.currentTimeMillis() / 1000L) shl 32
+            for (i in 0 until 8) {
+                reqBody[8 + i] = ((msgId ushr (i * 8)) and 0xFF).toByte()
+            }
+            reqBody[16] = 20
+            reqBody[20] = 0xf1.toByte()
+            reqBody[21] = 0x8e.toByte()
+            reqBody[22] = 0x7e.toByte()
+            reqBody[23] = 0xbe.toByte()
+            System.arraycopy(nonce, 0, reqBody, 24, 16)
+
+            val frame = ByteArray(4 + reqBody.size)
+            frame[0] = reqBody.size.toByte()
+            System.arraycopy(reqBody, 0, frame, 4, reqBody.size)
+            socket.getOutputStream().write(cipher.update(frame))
+            socket.getOutputStream().flush()
+
+            val rev = ByteArray(48)
+            for (i in 0 until 48) {
+                rev[i] = rnd[8 + 47 - i]
+            }
+            val mdDec = MessageDigest.getInstance("SHA-256")
+            mdDec.update(rev, 0, 32)
+            mdDec.update(secBytes)
+            val decKey = mdDec.digest()
+            val decIv = rev.copyOfRange(32, 48)
+            val decCipher = Cipher.getInstance("AES/CTR/NoPadding")
+            decCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(decKey, "AES"), IvParameterSpec(decIv))
+
+            val respEnc = ByteArray(128)
+            val rn = socket.getInputStream().read(respEnc)
+            val ping = System.currentTimeMillis() - start
+            if (rn <= 0) {
+                MtprotoProbeOutcome(ok = false, resPqVerified = false, pingMs = ping, error = "no_response")
+            } else {
+                val plain = decCipher.update(respEnc, 0, rn)
+                val hasResPq = plain.size >= 28 &&
+                    plain[24] == 0x63.toByte() &&
+                    plain[25] == 0x24.toByte() &&
+                    plain[26] == 0x16.toByte() &&
+                    plain[27] == 0x05.toByte()
+                MtprotoProbeOutcome(ok = true, resPqVerified = hasResPq, pingMs = ping)
+            }
+        }
+    } catch (e: ConnectException) {
+        MtprotoProbeOutcome(ok = false, resPqVerified = false, pingMs = 0L, error = "connect_refused")
+    } catch (e: Exception) {
+        MtprotoProbeOutcome(ok = false, resPqVerified = false, pingMs = 0L, error = e.message)
+    }
+}
+
 private suspend fun testLocalProxy(type: ProxyType, port: Int, secretHex: String): String = withContext(Dispatchers.IO) {
     val start = System.currentTimeMillis()
     try {
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress("127.0.0.1", port), 1200)
-            socket.soTimeout = 3000
-
-            when (type) {
-                ProxyType.MTPROTO -> {
-                    var rawHex = secretHex
-                    if (rawHex.length == 34 && (rawHex.startsWith("dd") || rawHex.startsWith("ee"))) {
-                        rawHex = rawHex.substring(2)
-                    }
-                    val secBytes = ByteArray(16)
-                    try {
-                        for (i in 0 until 16) {
-                            secBytes[i] = rawHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-                        }
-                    } catch (ignored: Exception) {}
-
-                    val rnd = ByteArray(64)
-                    SecureRandom().nextBytes(rnd)
-
-                    val prekey = rnd.copyOfRange(8, 40)
-                    val iv = rnd.copyOfRange(40, 56)
-
-                    val md = MessageDigest.getInstance("SHA-256")
-                    md.update(prekey)
-                    md.update(secBytes)
-                    val key = md.digest()
-
-                    val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-
-                    val encrypted = cipher.doFinal(rnd)
-
-                    val tailPlain = byteArrayOf(
-                        0xee.toByte(), 0xee.toByte(), 0xee.toByte(), 0xee.toByte(),
-                        0x02.toByte(), 0x00.toByte(),
-                        0x12.toByte(), 0x34.toByte()
-                    )
-
-                    for (i in 0 until 8) {
-                        val keystreamByte = (encrypted[56 + i].toInt() xor rnd[56 + i].toInt()).toByte()
-                        rnd[56 + i] = (tailPlain[i].toInt() xor keystreamByte.toInt()).toByte()
-                    }
-
-                    socket.getOutputStream().write(rnd)
-
-                    // Build real MTProto unencrypted req_pq_multi (0xbe7e8ef1) in Intermediate framing
-                    // to verify genuine end-to-end Telegram DC2 response (resPQ = 0x05162463).
-                    val nonce = ByteArray(16)
-                    SecureRandom().nextBytes(nonce)
-                    val reqBody = ByteArray(40)
-                    // auth_key_id = 0 (bytes 0..7)
-                    val msgId = (System.currentTimeMillis() / 1000L) shl 32
-                    for (i in 0 until 8) {
-                        reqBody[8 + i] = ((msgId ushr (i * 8)) and 0xFF).toByte()
-                    }
-                    // message_data_length = 20 (bytes 16..19 LE)
-                    reqBody[16] = 20
-                    // req_pq_multi constructor 0xbe7e8ef1 LE (bytes 20..23)
-                    reqBody[20] = 0xf1.toByte()
-                    reqBody[21] = 0x8e.toByte()
-                    reqBody[22] = 0x7e.toByte()
-                    reqBody[23] = 0xbe.toByte()
-                    System.arraycopy(nonce, 0, reqBody, 24, 16)
-
-                    val frame = ByteArray(4 + reqBody.size)
-                    frame[0] = reqBody.size.toByte()
-                    System.arraycopy(reqBody, 0, frame, 4, reqBody.size)
-                    val encFrame = cipher.update(frame)
-                    socket.getOutputStream().write(encFrame)
-                    socket.getOutputStream().flush()
-
-                    // Build decryptor using reversed 48-byte prekey+iv
-                    val rev = ByteArray(48)
-                    for (i in 0 until 48) {
-                        rev[i] = rnd[8 + 47 - i]
-                    }
-                    val mdDec = MessageDigest.getInstance("SHA-256")
-                    mdDec.update(rev, 0, 32)
-                    mdDec.update(secBytes)
-                    val decKey = mdDec.digest()
-                    val decIv = rev.copyOfRange(32, 48)
-                    val decCipher = Cipher.getInstance("AES/CTR/NoPadding")
-                    decCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(decKey, "AES"), IvParameterSpec(decIv))
-
-                    socket.soTimeout = 5000
-                    val respEnc = ByteArray(128)
-                    val rn = socket.getInputStream().read(respEnc)
-                    val ping = System.currentTimeMillis() - start
-                    if (rn <= 0) {
-                        return@withContext "Ошибка: Telegram DC2 не ответил через MTProto (:$port)"
-                    }
-                    val plain = decCipher.update(respEnc, 0, rn)
-                    // Check for resPQ constructor 0x05162463 LE (63 24 16 05) at offset 4+20=24
-                    val hasResPq = plain.size >= 28 &&
-                        plain[24] == 0x63.toByte() &&
-                        plain[25] == 0x24.toByte() &&
-                        plain[26] == 0x16.toByte() &&
-                        plain[27] == 0x05.toByte()
-                    return@withContext if (hasResPq) {
-                        "OK: Telegram DC2 ответил resPQ ($ping мс)"
-                    } else {
-                        "OK: MTProto-канал до Telegram активен ($ping мс)"
-                    }
+        when (type) {
+            ProxyType.MTPROTO -> {
+                val secBytes = parseSecretBytes(secretHex)
+                val dc2 = probeMtprotoDc(port, secBytes, dcId = 2)
+                if (dc2.error == "connect_refused") {
+                    return@withContext "Порт :$port не запущен. Включите защиту на главном экране!"
                 }
+                val dc1 = probeMtprotoDc(port, secBytes, dcId = 1)
+                when {
+                    dc2.resPqVerified && dc1.resPqVerified ->
+                        "OK: Telegram DC2 (${dc2.pingMs} мс) и DC1 (${dc1.pingMs} мс) ответили resPQ"
+                    dc2.resPqVerified ->
+                        "OK: Telegram DC2 ответил resPQ (${dc2.pingMs} мс)"
+                    dc1.resPqVerified ->
+                        "OK: Telegram DC1 ответил resPQ (${dc1.pingMs} мс)"
+                    dc2.ok ->
+                        "OK: MTProto-канал до Telegram активен (${dc2.pingMs} мс)"
+                    dc1.ok ->
+                        "OK: MTProto-канал до Telegram активен (${dc1.pingMs} мс)"
+                    else ->
+                        "Ошибка: Telegram DC не ответил через MTProto (:$port)"
+                }
+            }
 
-                ProxyType.HTTP -> {
+            ProxyType.HTTP -> {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", port), 1200)
+                    socket.soTimeout = 3000
                     val writer = OutputStreamWriter(socket.getOutputStream(), "UTF-8")
                     val reader = BufferedReader(InputStreamReader(socket.getInputStream(), "UTF-8"))
 
@@ -461,13 +494,17 @@ private suspend fun testLocalProxy(type: ProxyType, port: Int, secretHex: String
                     val statusLine = reader.readLine()
                     val ping = System.currentTimeMillis() - start
                     if (statusLine != null && (statusLine.contains("200") || statusLine.contains("OK"))) {
-                        return@withContext "OK: HTTP прокси активен ($ping мс)"
+                        "OK: HTTP прокси активен ($ping мс)"
                     } else {
-                        return@withContext "OK: Порт $port доступен ($ping мс)"
+                        "OK: Порт $port доступен ($ping мс)"
                     }
                 }
+            }
 
-                ProxyType.SOCKS5 -> {
+            ProxyType.SOCKS5 -> {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", port), 1200)
+                    socket.soTimeout = 3000
                     val out = socket.getOutputStream()
                     val input = socket.getInputStream()
                     out.write(byteArrayOf(0x05, 0x01, 0x00))
@@ -476,16 +513,16 @@ private suspend fun testLocalProxy(type: ProxyType, port: Int, secretHex: String
 
                     val ping = System.currentTimeMillis() - start
                     if (authResp[0] == 0x05.toByte() && authResp[1] == 0x00.toByte()) {
-                        return@withContext "OK: SOCKS5 прокси активен ($ping мс)"
+                        "OK: SOCKS5 прокси активен ($ping мс)"
                     } else {
-                        return@withContext "Ошибка: SOCKS5 ответил неожиданным кодом"
+                        "Ошибка: SOCKS5 ответил неожиданным кодом"
                     }
                 }
             }
         }
     } catch (e: ConnectException) {
-        return@withContext "Порт :$port не запущен. Включите защиту на главном экране!"
+        "Порт :$port не запущен. Включите защиту на главном экране!"
     } catch (e: Exception) {
-        return@withContext "Ошибка подключения к 127.0.0.1:$port: ${e.message}"
+        "Ошибка подключения к 127.0.0.1:$port: ${e.message}"
     }
 }

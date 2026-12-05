@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/des1nk/GoGoDPI/releases/latest/download/GoGoDPI.apk">
-    <img src="https://img.shields.io/badge/Download-GoGoDPI%20v2.4.4-34D399?style=for-the-badge&logo=android&logoColor=070B12" alt="Download GoGoDPI" />
+    <img src="https://img.shields.io/badge/Download-GoGoDPI%20v2.4.5-34D399?style=for-the-badge&logo=android&logoColor=070B12" alt="Download GoGoDPI" />
   </a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20%7C%20Android%20TV-38BDF8?style=for-the-badge" alt="Android 8.0+ & Android TV" />
   <img src="https://img.shields.io/badge/UI-Deep%20Obsidian%20Compose-6366F1?style=for-the-badge" alt="Jetpack Compose Deep Obsidian" />

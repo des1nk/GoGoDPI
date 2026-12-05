@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,26 +36,116 @@ const (
 	ProtoTagPaddedIntermediate = 0xdddddddd
 
 	DefaultTgWsSecretHex = "dd00000000000000000000000000000000"
+
+	wsPoolSizePerBucket = 4
+	wsPoolMaxAge        = 110 * time.Second
+	cfCooldownDuration  = 30 * time.Second
+	maxMtprotoPacketLen = 16 * 1024 * 1024
 )
 
-// Official Telegram WebSocket fallback IPv4 endpoints per DC (used only if DNS lookup returns no A records)
-var tgOfficialFallbackIps = map[int][]string{
-	1: {"149.154.167.220", "149.154.175.53", "149.154.175.50"},
-	2: {"149.154.167.220", "149.154.167.51", "149.154.167.50"},
-	3: {"149.154.167.220", "149.154.175.100", "149.154.175.53"},
-	4: {"149.154.167.220", "149.154.167.91", "149.154.167.92"},
-	5: {"149.154.167.220", "91.108.56.130", "91.108.56.100"},
+// Official direct WebSocket edge redirects supported by Telegram kws gateways.
+var tgDirectWsRedirects = map[int]string{
+	2: "149.154.167.220",
+	4: "149.154.167.220",
 }
 
-type tgWsWinner struct {
-	domain    string
-	ip        string
-	useSplit  bool
-	expiresAt time.Time
+// Official Telegram direct MTProto TCP IPv4 endpoints (Tier 3 fallback).
+var tgTcpDefaultIps = map[int]string{
+	1:   "149.154.175.50",
+	2:   "149.154.167.51",
+	3:   "149.154.175.100",
+	4:   "149.154.167.91",
+	5:   "149.154.171.5",
+	203: "91.105.192.100",
+}
+
+var tgTcpTestIps = map[int]string{
+	1: "149.154.175.10",
+	2: "149.154.167.40",
+	3: "149.154.175.117",
+}
+
+var encodedCfProxyDomains = []string{
+	"virkgj.com",
+	"vmmzovy.com",
+	"mkuosckvso.com",
+	"zaewayzmplad.com",
+	"twdmbzcm.com",
+	"awzwsldi.com",
+	"clngqrflngqin.com",
+	"tjacxbqtj.com",
+	"bxaxtxmrw.com",
+	"dmohrsgmohcrwb.com",
+	"vwbmtmoi.com",
+	"khgrre.com",
+	"ulihssf.com",
+	"tmhqsdqmfpmk.com",
+	"xwuwoqbm.com",
+	"orgcnunpj.com",
+	"zhkuldz.com",
+	"zypoljnslxa.com",
+	"efabnxaowuzs.com",
+	"zaftuzsftqdq.com",
+}
+
+func decodeCfProxyDomain(s string) string {
+	if !strings.HasSuffix(s, ".com") {
+		return s
+	}
+	p := s[:len(s)-4]
+	n := 0
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			n++
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(p) + 6)
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c >= 'a' && c <= 'z' {
+			shifted := (int(c-'a') - n) % 26
+			if shifted < 0 {
+				shifted += 26
+			}
+			b.WriteByte(byte('a' + shifted))
+		} else if c >= 'A' && c <= 'Z' {
+			shifted := (int(c-'A') - n) % 26
+			if shifted < 0 {
+				shifted += 26
+			}
+			b.WriteByte(byte('A' + shifted))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	b.WriteString(".co.uk")
+	return b.String()
+}
+
+var defaultCfProxyDomains = func() []string {
+	out := make([]string, 0, len(encodedCfProxyDomains))
+	for _, enc := range encodedCfProxyDomains {
+		out = append(out, decodeCfProxyDomain(enc))
+	}
+	return out
+}()
+
+type wsPoolKey struct {
+	dc       int
+	isMedia  bool
+	isTestDc bool
+}
+
+type wsPoolEntry struct {
+	conn      *websocket.Conn
+	createdAt time.Time
+	route     string
 }
 
 // tlsSplitConn wraps a raw TCP connection and splits ONLY the initial TLS ClientHello
-// across RFC-valid TLS records (breaking SNI inspection on DPI/TSPU) before passing all
+// across RFC-valid TLS records (breaking SNI inspection on DPI) before passing all
 // subsequent WebSocket frames through at full wire speed.
 type tlsSplitConn struct {
 	net.Conn
@@ -93,27 +185,37 @@ func (c *tlsSplitConn) Write(p []byte) (int, error) {
 }
 
 // TgWsServer implements a local MTProto-over-WebSocket proxy bridging Telegram clients
-// to Telegram's official WebSocket gateways (wss://kws{1..5}.web.telegram.org/apiws)
-// with built-in Core v2 TLS ClientHello splitting and per-DC Happy-Eyeballs failover.
+// across Direct WS, Domain Fronting, Cloudflare Proxy (TLS + HTTP), and direct TCP fallback.
 type TgWsServer struct {
-	port        int
-	secret      []byte
-	listener    net.Listener
-	running     bool
-	mu          sync.Mutex
-	activeConns map[net.Conn]struct{}
-	activeWs    map[*websocket.Conn]struct{}
-	dcWinners   map[int]tgWsWinner
+	port             int
+	secret           []byte
+	listener         net.Listener
+	running          bool
+	stopCh           chan struct{}
+	mu               sync.Mutex
+	activeConns      map[net.Conn]struct{}
+	activeWs         map[*websocket.Conn]struct{}
+	wsPool           map[wsPoolKey][]wsPoolEntry
+	wsRefilling      map[wsPoolKey]bool
+	tryFrontingFirst bool
+	cfProxyDomains   []string
+	cfDcDomain       map[int]string
+	cfCooldown       map[string]time.Time
+	cfTlsWins        int
+	cfHttpWins       int
+	tcpCooldown      map[string]time.Time
+	tcpFailures      map[string]int
 }
 
 // NewTgWsServer creates a new MTProto WebSocket proxy server.
 func NewTgWsServer(port int, secretHex string) *TgWsServer {
-	if secretHex == "" {
-		secretHex = DefaultTgWsSecretHex
+	cleaned := strings.ToLower(strings.TrimSpace(secretHex))
+	if cleaned == "" {
+		cleaned = DefaultTgWsSecretHex
 	}
 
-	rawHex := secretHex
-	if len(rawHex) == 34 && (rawHex[:2] == "dd" || rawHex[:2] == "ee") {
+	rawHex := cleaned
+	if len(rawHex) == 34 && (strings.HasPrefix(rawHex, "dd") || strings.HasPrefix(rawHex, "ee")) {
 		rawHex = rawHex[2:]
 	}
 	sec, err := hex.DecodeString(rawHex)
@@ -121,12 +223,24 @@ func NewTgWsServer(port int, secretHex string) *TgWsServer {
 		sec = make([]byte, 16)
 	}
 
+	domainsCopy := append([]string(nil), defaultCfProxyDomains...)
+	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+	rng.Shuffle(len(domainsCopy), func(i, j int) {
+		domainsCopy[i], domainsCopy[j] = domainsCopy[j], domainsCopy[i]
+	})
+
 	return &TgWsServer{
-		port:        port,
-		secret:      sec,
-		activeConns: make(map[net.Conn]struct{}),
-		activeWs:    make(map[*websocket.Conn]struct{}),
-		dcWinners:   make(map[int]tgWsWinner),
+		port:           port,
+		secret:         sec,
+		activeConns:    make(map[net.Conn]struct{}),
+		activeWs:       make(map[*websocket.Conn]struct{}),
+		wsPool:         make(map[wsPoolKey][]wsPoolEntry),
+		wsRefilling:    make(map[wsPoolKey]bool),
+		cfProxyDomains: domainsCopy,
+		cfDcDomain:     make(map[int]string),
+		cfCooldown:     make(map[string]time.Time),
+		tcpCooldown:    make(map[string]time.Time),
+		tcpFailures:    make(map[string]int),
 	}
 }
 
@@ -142,26 +256,32 @@ func (s *TgWsServer) Start(addrs ...string) error {
 // StartAddr begins listening on a custom address (e.g. 127.0.0.1:1443).
 func (s *TgWsServer) StartAddr(addr string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.running {
+		s.mu.Unlock()
 		return nil
 	}
 
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("failed to bind tg-ws server on %s: %w", addr, err)
 	}
 
 	s.listener = l
 	s.running = true
+	stopCh := make(chan struct{})
+	s.stopCh = stopCh
+	s.mu.Unlock()
+
 	log.Printf("[TG-WS] MTProto WebSocket Proxy listening on %s", addr)
 
 	go s.acceptLoop()
+	go s.warmupWsPool(stopCh)
+	go s.poolMaintainerLoop(stopCh)
 	return nil
 }
 
-// Stop gracefully shuts down the server and all active connections.
+// Stop gracefully shuts down the server, background pool goroutines, and all connections.
 func (s *TgWsServer) Stop() {
 	s.mu.Lock()
 	if !s.running {
@@ -169,6 +289,10 @@ func (s *TgWsServer) Stop() {
 		return
 	}
 	s.running = false
+	if s.stopCh != nil {
+		close(s.stopCh)
+		s.stopCh = nil
+	}
 	if s.listener != nil {
 		_ = s.listener.Close()
 		s.listener = nil
@@ -179,9 +303,19 @@ func (s *TgWsServer) Stop() {
 	for ws := range s.activeWs {
 		_ = ws.Close()
 	}
+	for _, entries := range s.wsPool {
+		for _, entry := range entries {
+			_ = entry.conn.Close()
+		}
+	}
 	s.activeConns = make(map[net.Conn]struct{})
 	s.activeWs = make(map[*websocket.Conn]struct{})
-	s.dcWinners = make(map[int]tgWsWinner)
+	s.wsPool = make(map[wsPoolKey][]wsPoolEntry)
+	s.wsRefilling = make(map[wsPoolKey]bool)
+	s.cfDcDomain = make(map[int]string)
+	s.cfCooldown = make(map[string]time.Time)
+	s.tcpCooldown = make(map[string]time.Time)
+	s.tcpFailures = make(map[string]int)
 	s.mu.Unlock()
 
 	log.Println("[TG-WS] MTProto WebSocket Proxy stopped")
@@ -200,7 +334,10 @@ func (s *TgWsServer) acceptLoop() {
 
 		conn, err := l.Accept()
 		if err != nil {
-			if !s.running {
+			s.mu.Lock()
+			stillRunning := s.running
+			s.mu.Unlock()
+			if !stillRunning {
 				return
 			}
 			continue
@@ -227,21 +364,42 @@ func (s *TgWsServer) handleConnection(client net.Conn) {
 	s.handleConnectionWithPrefix(client, nil)
 }
 
-func normalizeTelegramDc(rawDc int16) int {
-	dc := int(rawDc)
+func parseTelegramDc(rawDc int16) (dc int, isMedia bool, isTestDc bool) {
+	isMedia = rawDc < 0
+	dc = int(rawDc)
 	if dc < 0 {
 		dc = -dc
 	}
-	if dc > 10000 {
+	if dc >= 10000 {
+		isTestDc = true
 		dc -= 10000
 	}
-	if dc < 1 || dc > 5 {
-		return 2
+	if dc != 203 && (dc < 1 || dc > 5) {
+		dc = 2
 	}
+	return dc, isMedia, isTestDc
+}
+
+func normalizeTelegramDc(rawDc int16) int {
+	dc, _, _ := parseTelegramDc(rawDc)
 	return dc
 }
 
+func wsDomainsForDc(dc int, isMedia bool) []string {
+	if dc == 203 {
+		dc = 2
+	}
+	if !isMedia {
+		return []string{fmt.Sprintf("kws%d.web.telegram.org", dc)}
+	}
+	return []string{
+		fmt.Sprintf("kws%d-1.web.telegram.org", dc),
+		fmt.Sprintf("kws%d.web.telegram.org", dc),
+	}
+}
+
 func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) {
+	started := time.Now()
 	defer func() {
 		_ = client.Close()
 		s.mu.Lock()
@@ -263,10 +421,10 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 	}
 
 	matchedSecret := s.secret
-	dc, protoTag, cltDecPrekeyIv, ok := s.tryHandshake(handshake, s.secret)
+	rawDc, protoTag, cltDecPrekeyIv, ok := s.tryHandshake(handshake, s.secret)
 	if !ok {
 		matchedSecret = []byte{}
-		dc, protoTag, cltDecPrekeyIv, ok = s.tryHandshake(handshake, matchedSecret)
+		rawDc, protoTag, cltDecPrekeyIv, ok = s.tryHandshake(handshake, matchedSecret)
 		if !ok {
 			log.Printf("[TG-WS] Invalid MTProto handshake from %s", client.RemoteAddr())
 			return
@@ -275,51 +433,95 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 
 	_ = client.SetDeadline(time.Time{})
 
-	dcId := normalizeTelegramDc(dc)
-	log.Printf("[TG-WS] Client %s requested Telegram DC%d (raw=%d, proto=0x%08x)", client.RemoteAddr(), dcId, dc, protoTag)
+	dc, isMedia, isTestDc := parseTelegramDc(rawDc)
+	relayDcIdx := int16(dc)
+	if isMedia {
+		relayDcIdx = -relayDcIdx
+	}
+
+	mediaTag := ""
+	if isMedia {
+		mediaTag = " media"
+	}
+	testTag := ""
+	if isTestDc {
+		testTag = " test"
+	}
 
 	cltDecryptor, cltEncryptor := s.buildClientCrypto(cltDecPrekeyIv, matchedSecret)
-
-	wsConn, err := s.connectUpstreamWs(dcId)
-	if err != nil {
-		log.Printf("[TG-WS] Failed to connect upstream WebSocket for DC%d: %v", dcId, err)
-		return
-	}
-	defer wsConn.Close()
-
-	s.mu.Lock()
-	s.activeWs[wsConn] = struct{}{}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.activeWs, wsConn)
-		s.mu.Unlock()
-	}()
-
-	relayInit, tgEncryptor, tgDecryptor := s.generateRelayInit(protoTag, dc)
-	if err := wsConn.WriteMessage(websocket.BinaryMessage, relayInit); err != nil {
-		log.Printf("[TG-WS] Failed to send relay_init to WS: %v", err)
-		return
-	}
-
-	log.Printf("[TG-WS] Relay tunnel active for %s <-> DC%d", client.RemoteAddr(), dcId)
+	relayInit, tgEncryptor, tgDecryptor := s.generateRelayInit(protoTag, relayDcIdx)
 
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		_ = tc.SetNoDelay(true)
 	}
+
+	// Tier 1: Direct WebSocket Pool / Direct WS / Domain Fronting
+	wsConn, route := s.connectDirectWs(dc, isMedia, isTestDc)
+	if wsConn != nil {
+		if err := wsConn.WriteMessage(websocket.BinaryMessage, relayInit); err == nil {
+			s.bridgeWsSession(client, wsConn, route, dc, mediaTag+testTag, protoTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
+			return
+		}
+		_ = wsConn.Close()
+	}
+
+	// Tier 2: Cloudflare Proxy Fallback (TLS :443 + HTTP :80) for DC1-5 and DC203
+	if !isTestDc {
+		cfWs, cfRoute, err := s.connectCfWsFallback(dc)
+		if err == nil && cfWs != nil {
+			if err := cfWs.WriteMessage(websocket.BinaryMessage, relayInit); err == nil {
+				s.bridgeWsSession(client, cfWs, cfRoute, dc, mediaTag+testTag, protoTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
+				return
+			}
+			_ = cfWs.Close()
+		}
+	}
+
+	// Tier 3: Direct TCP Obfuscated2 Fallback
+	tcpConn, err := s.connectTcpFallback(dc, isTestDc, relayInit)
+	if err == nil && tcpConn != nil {
+		s.bridgeTcpSession(client, tcpConn, dc, mediaTag+testTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
+		return
+	}
+
+	log.Printf("[TG-WS] All routes failed for %s -> DC%d%s%s (%v)", client.RemoteAddr(), dc, mediaTag, testTag, err)
+}
+
+func (s *TgWsServer) bridgeWsSession(
+	client net.Conn,
+	wsConn *websocket.Conn,
+	route string,
+	dc int,
+	tag string,
+	protoTag uint32,
+	cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor cipher.Stream,
+	started time.Time,
+) {
+	s.mu.Lock()
+	s.activeWs[wsConn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		_ = wsConn.Close()
+		s.mu.Lock()
+		delete(s.activeWs, wsConn)
+		s.mu.Unlock()
+	}()
+
 	if tc, ok := wsConn.UnderlyingConn().(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		_ = tc.SetNoDelay(true)
 	}
-
 	wsConn.SetReadLimit(64 * 1024 * 1024)
 
+	log.Printf("[TG-WS] Relay active %s <-> DC%d%s via %s (proto=0x%08x)", client.RemoteAddr(), dc, tag, route, protoTag)
+
+	var upBytes, downBytes int64
 	errChan := make(chan error, 2)
 
-	// Goroutine 1: Client TCP -> Decrypt -> MsgSplitter -> Encrypt -> WebSocket Binary Frame
+	// Client TCP -> Decrypt -> MsgSplitter -> Encrypt -> WebSocket Binary Frame
 	go func() {
 		buf := make([]byte, 131072)
 		splitter := NewMsgSplitter(protoTag)
@@ -333,8 +535,9 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 				errChan <- err
 				return
 			}
-			chunk := buf[:n]
-			cltDecryptor.XORKeyStream(chunk, chunk)
+			upBytes += int64(n)
+			chunk := make([]byte, n)
+			cltDecryptor.XORKeyStream(chunk, buf[:n])
 			packets := splitter.Feed(chunk)
 			for _, pkt := range packets {
 				tgEncryptor.XORKeyStream(pkt, pkt)
@@ -346,7 +549,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 		}
 	}()
 
-	// Goroutine 2: WebSocket Binary Frame -> Decrypt -> Encrypt -> Client TCP
+	// WebSocket Binary Frame -> Decrypt -> Encrypt -> Client TCP
 	go func() {
 		for {
 			msgType, data, err := wsConn.ReadMessage()
@@ -355,9 +558,9 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 				return
 			}
 			if msgType == websocket.BinaryMessage && len(data) > 0 {
+				downBytes += int64(len(data))
 				tgDecryptor.XORKeyStream(data, data)
 				cltEncryptor.XORKeyStream(data, data)
-
 				if _, err := client.Write(data); err != nil {
 					errChan <- err
 					return
@@ -367,6 +570,502 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 	}()
 
 	<-errChan
+	log.Printf("[TG-WS] Session closed %s <-> DC%d%s (%s): ^%dB v%dB in %s",
+		client.RemoteAddr(), dc, tag, route, upBytes, downBytes, time.Since(started).Round(time.Millisecond))
+}
+
+func (s *TgWsServer) bridgeTcpSession(
+	client net.Conn,
+	remote net.Conn,
+	dc int,
+	tag string,
+	cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor cipher.Stream,
+	started time.Time,
+) {
+	defer func() {
+		_ = remote.Close()
+		s.mu.Lock()
+		delete(s.activeConns, remote)
+		s.mu.Unlock()
+	}()
+
+	s.mu.Lock()
+	s.activeConns[remote] = struct{}{}
+	s.mu.Unlock()
+
+	log.Printf("[TG-WS] Relay active %s <-> DC%d%s via tcp-fallback", client.RemoteAddr(), dc, tag)
+
+	var upBytes, downBytes int64
+	errChan := make(chan error, 2)
+
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, err := client.Read(buf)
+			if n > 0 {
+				upBytes += int64(n)
+				chunk := make([]byte, n)
+				cltDecryptor.XORKeyStream(chunk, buf[:n])
+				tgEncryptor.XORKeyStream(chunk, chunk)
+				if _, wErr := remote.Write(chunk); wErr != nil {
+					errChan <- wErr
+					return
+				}
+			}
+			if err != nil {
+				errChan <- err
+				return
+			}
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, err := remote.Read(buf)
+			if n > 0 {
+				downBytes += int64(n)
+				chunk := make([]byte, n)
+				tgDecryptor.XORKeyStream(chunk, buf[:n])
+				cltEncryptor.XORKeyStream(chunk, chunk)
+				if _, wErr := client.Write(chunk); wErr != nil {
+					errChan <- wErr
+					return
+				}
+			}
+			if err != nil {
+				errChan <- err
+				return
+			}
+		}
+	}()
+
+	<-errChan
+	log.Printf("[TG-WS] Session closed %s <-> DC%d%s (tcp-fallback): ^%dB v%dB in %s",
+		client.RemoteAddr(), dc, tag, upBytes, downBytes, time.Since(started).Round(time.Millisecond))
+}
+
+func (s *TgWsServer) connectDirectWs(dc int, isMedia, isTestDc bool) (*websocket.Conn, string) {
+	targetIp, ok := tgDirectWsRedirects[dc]
+	if !ok || targetIp == "" {
+		return nil, ""
+	}
+
+	key := wsPoolKey{dc: dc, isMedia: isMedia, isTestDc: isTestDc}
+	now := time.Now()
+
+	// Pop pre-warmed WS from pool
+	s.mu.Lock()
+	bucket := s.wsPool[key]
+	var popped *wsPoolEntry
+	for len(bucket) > 0 {
+		entry := bucket[0]
+		bucket = bucket[1:]
+		if now.Sub(entry.createdAt) < wsPoolMaxAge {
+			e := entry
+			popped = &e
+			break
+		}
+		_ = entry.conn.Close()
+	}
+	s.wsPool[key] = bucket
+	s.mu.Unlock()
+
+	if popped != nil {
+		s.triggerPoolRefill(key)
+		return popped.conn, "ws-pool(" + popped.route + ")"
+	}
+
+	s.triggerPoolRefill(key)
+
+	// Fast on-demand direct WS connect before moving to CF fallback
+	return s.dialDirectWsBucket(key, 3200*time.Millisecond)
+}
+
+func (s *TgWsServer) warmupWsPool(stopCh chan struct{}) {
+	keys := []wsPoolKey{
+		{dc: 2, isMedia: false, isTestDc: false},
+		{dc: 4, isMedia: false, isTestDc: false},
+		{dc: 2, isMedia: true, isTestDc: false},
+		{dc: 4, isMedia: true, isTestDc: false},
+	}
+	for _, key := range keys {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		s.triggerPoolRefill(key)
+	}
+}
+
+func (s *TgWsServer) poolMaintainerLoop(stopCh chan struct{}) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			if !s.running {
+				s.mu.Unlock()
+				return
+			}
+			now := time.Now()
+			var refillKeys []wsPoolKey
+			for key, entries := range s.wsPool {
+				kept := entries[:0]
+				for _, entry := range entries {
+					if now.Sub(entry.createdAt) < wsPoolMaxAge {
+						kept = append(kept, entry)
+					} else {
+						_ = entry.conn.Close()
+					}
+				}
+				s.wsPool[key] = kept
+				if len(kept) < wsPoolSizePerBucket {
+					refillKeys = append(refillKeys, key)
+				}
+			}
+			s.mu.Unlock()
+			for _, k := range refillKeys {
+				s.triggerPoolRefill(k)
+			}
+		}
+	}
+}
+
+func (s *TgWsServer) triggerPoolRefill(key wsPoolKey) {
+	if _, ok := tgDirectWsRedirects[key.dc]; !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.running || s.wsRefilling[key] || len(s.wsPool[key]) >= wsPoolSizePerBucket {
+		s.mu.Unlock()
+		return
+	}
+	s.wsRefilling[key] = true
+	needed := wsPoolSizePerBucket - len(s.wsPool[key])
+	stopCh := s.stopCh
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.wsRefilling, key)
+			s.mu.Unlock()
+		}()
+
+		var wg sync.WaitGroup
+		for i := 0; i < needed; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				conn, route := s.dialDirectWsBucket(key, 4000*time.Millisecond)
+				if conn == nil {
+					return
+				}
+				s.mu.Lock()
+				if !s.running || len(s.wsPool[key]) >= wsPoolSizePerBucket {
+					s.mu.Unlock()
+					_ = conn.Close()
+					return
+				}
+				s.wsPool[key] = append(s.wsPool[key], wsPoolEntry{
+					conn:      conn,
+					createdAt: time.Now(),
+					route:     route,
+				})
+				s.mu.Unlock()
+			}()
+		}
+		wg.Wait()
+	}()
+}
+
+func (s *TgWsServer) dialDirectWsBucket(key wsPoolKey, timeout time.Duration) (*websocket.Conn, string) {
+	targetIp, ok := tgDirectWsRedirects[key.dc]
+	if !ok || targetIp == "" {
+		return nil, ""
+	}
+	domains := wsDomainsForDc(key.dc, key.isMedia)
+	path := "/apiws"
+	if key.isTestDc {
+		path = "/apiws_test"
+	}
+
+	s.mu.Lock()
+	frontingFirst := s.tryFrontingFirst
+	s.mu.Unlock()
+
+	type dialAttempt struct {
+		fronted bool
+		split   bool
+		route   string
+	}
+	var order []dialAttempt
+	if frontingFirst {
+		order = []dialAttempt{
+			{fronted: true, split: false, route: "ws-fronting"},
+			{fronted: false, split: false, route: "ws-direct"},
+			{fronted: false, split: true, route: "ws-split"},
+		}
+	} else {
+		order = []dialAttempt{
+			{fronted: false, split: false, route: "ws-direct"},
+			{fronted: true, split: false, route: "ws-fronting"},
+			{fronted: false, split: true, route: "ws-split"},
+		}
+	}
+
+	for _, domain := range domains {
+		for _, att := range order {
+			sniOverride := ""
+			if att.fronted {
+				sniOverride = "sprinthost.ru"
+			}
+			conn, err := dialRawTelegramWs(domain, targetIp, sniOverride, path, true, att.split, timeout)
+			if err == nil && conn != nil {
+				s.mu.Lock()
+				s.tryFrontingFirst = att.fronted
+				s.mu.Unlock()
+				return conn, att.route
+			}
+		}
+	}
+	return nil, ""
+}
+
+func (s *TgWsServer) connectCfWsFallback(dc int) (*websocket.Conn, string, error) {
+	s.mu.Lock()
+	sticky := s.cfDcDomain[dc]
+	prefersTls := s.cfTlsWins >= s.cfHttpWins
+	domains := make([]string, 0, len(s.cfProxyDomains))
+	if sticky != "" {
+		domains = append(domains, sticky)
+	}
+	for _, d := range s.cfProxyDomains {
+		if d != sticky {
+			domains = append(domains, d)
+		}
+	}
+	s.mu.Unlock()
+
+	var lastErr error
+	attempts := 0
+	const maxAttempts = 6
+
+	for _, baseDomain := range domains {
+		host := fmt.Sprintf("kws%d.%s", dc, baseDomain)
+		modes := []bool{prefersTls, !prefersTls}
+
+		for _, useTls := range modes {
+			if attempts >= maxAttempts {
+				return nil, "", fmt.Errorf("cloudflare fallback exhausted (%d attempts): %w", attempts, lastErr)
+			}
+
+			coolKey := fmt.Sprintf("%s|%v", baseDomain, useTls)
+			s.mu.Lock()
+			coolUntil, inCool := s.cfCooldown[coolKey]
+			s.mu.Unlock()
+			if inCool && time.Now().Before(coolUntil) {
+				continue
+			}
+
+			attempts++
+			timeout := 2500 * time.Millisecond
+			if !useTls {
+				timeout = 3000 * time.Millisecond
+			}
+
+			conn, err := dialRawTelegramWs(host, "", "", "/apiws", useTls, false, timeout)
+			if err == nil && conn != nil {
+				route := "cf-http"
+				s.mu.Lock()
+				if useTls {
+					route = "cf-tls"
+					s.cfTlsWins++
+				} else {
+					s.cfHttpWins++
+				}
+				s.cfDcDomain[dc] = baseDomain
+				delete(s.cfCooldown, coolKey)
+				s.mu.Unlock()
+				return conn, route, nil
+			}
+
+			lastErr = err
+			if isTimeoutError(err) {
+				s.mu.Lock()
+				s.cfCooldown[coolKey] = time.Now().Add(cfCooldownDuration)
+				s.mu.Unlock()
+			}
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all cloudflare endpoints unavailable or cooling down for DC%d", dc)
+	}
+	return nil, "", lastErr
+}
+
+func (s *TgWsServer) connectTcpFallback(dc int, isTestDc bool, relayInit []byte) (net.Conn, error) {
+	ip := tgTcpDefaultIps[dc]
+	if isTestDc {
+		ip = tgTcpTestIps[dc]
+	}
+	if ip == "" {
+		return nil, fmt.Errorf("no direct TCP endpoint for DC%d (test=%v)", dc, isTestDc)
+	}
+
+	s.mu.Lock()
+	retryAfter, hasBackoff := s.tcpCooldown[ip]
+	s.mu.Unlock()
+	if hasBackoff && time.Now().Before(retryAfter) {
+		return nil, fmt.Errorf("tcp endpoint %s:443 in backoff", ip)
+	}
+
+	conn, err := net.DialTimeout("tcp4", net.JoinHostPort(ip, "443"), 4500*time.Millisecond)
+	if err != nil {
+		s.mu.Lock()
+		fails := s.tcpFailures[ip] + 1
+		s.tcpFailures[ip] = fails
+		shift := fails - 1
+		if shift > 7 {
+			shift = 7
+		}
+		backoff := 30 * time.Second * time.Duration(1<<shift)
+		if backoff > time.Hour {
+			backoff = time.Hour
+		}
+		s.tcpCooldown[ip] = time.Now().Add(backoff)
+		s.mu.Unlock()
+		return nil, err
+	}
+
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		_ = tc.SetNoDelay(true)
+	}
+	if _, err := conn.Write(relayInit); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	s.mu.Lock()
+	delete(s.tcpFailures, ip)
+	delete(s.tcpCooldown, ip)
+	s.mu.Unlock()
+	return conn, nil
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline")
+}
+
+func dialRawTelegramWs(
+	hostHeader string,
+	targetIp string,
+	sniOverride string,
+	path string,
+	useTls bool,
+	useSplit bool,
+	timeout time.Duration,
+) (*websocket.Conn, error) {
+	port := "80"
+	scheme := "ws"
+	if useTls {
+		port = "443"
+		scheme = "wss"
+	}
+	if path == "" {
+		path = "/apiws"
+	}
+
+	var tlsCfg *tls.Config
+	if useTls {
+		sni := hostHeader
+		if sniOverride != "" {
+			sni = sniOverride
+		}
+		tlsCfg = &tls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true,
+		}
+	}
+
+	dialer := websocket.Dialer{
+		ReadBufferSize:   256 * 1024,
+		WriteBufferSize:  256 * 1024,
+		TLSClientConfig:  tlsCfg,
+		HandshakeTimeout: timeout,
+		Subprotocols:     []string{"binary"},
+		NetDial: func(network, addr string) (net.Conn, error) {
+			var candidateIps []string
+			if targetIp != "" {
+				candidateIps = []string{targetIp}
+			} else if net.ParseIP(hostHeader) != nil {
+				candidateIps = []string{hostHeader}
+			} else if ips, err := dnsLookupAllFunc(hostHeader); err == nil && len(ips) > 0 {
+				candidateIps = ips
+			}
+
+			var raw net.Conn
+			var dialErr error
+			if len(candidateIps) > 0 {
+				perIpTimeout := timeout
+				if len(candidateIps) > 1 {
+					perIpTimeout = timeout / 2
+					if perIpTimeout < 1200*time.Millisecond {
+						perIpTimeout = 1200 * time.Millisecond
+					}
+				}
+				for _, ip := range candidateIps {
+					raw, dialErr = net.DialTimeout("tcp4", net.JoinHostPort(ip, port), perIpTimeout)
+					if dialErr == nil {
+						break
+					}
+				}
+			} else {
+				raw, dialErr = net.DialTimeout("tcp4", net.JoinHostPort(hostHeader, port), timeout)
+			}
+			if dialErr != nil {
+				return nil, dialErr
+			}
+
+			if tc, ok := raw.(*net.TCPConn); ok {
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(30 * time.Second)
+				_ = tc.SetNoDelay(true)
+			}
+			if useTls && useSplit {
+				return &tlsSplitConn{Conn: raw}, nil
+			}
+			return raw, nil
+		},
+	}
+
+	wsUrl := fmt.Sprintf("%s://%s%s", scheme, hostHeader, path)
+	conn, _, err := dialer.Dial(wsUrl, make(http.Header))
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(64 * 1024 * 1024)
+	return conn, nil
 }
 
 // MsgSplitter reassembles incoming TCP stream data into complete MTProto transport packets
@@ -374,6 +1073,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 type MsgSplitter struct {
 	proto    uint32
 	plainBuf []byte
+	disabled bool
 }
 
 func NewMsgSplitter(proto uint32) *MsgSplitter {
@@ -384,6 +1084,15 @@ func NewMsgSplitter(proto uint32) *MsgSplitter {
 }
 
 func (s *MsgSplitter) Feed(chunk []byte) [][]byte {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if s.disabled {
+		out := make([]byte, len(chunk))
+		copy(out, chunk)
+		return [][]byte{out}
+	}
+
 	s.plainBuf = append(s.plainBuf, chunk...)
 	var packets [][]byte
 
@@ -392,13 +1101,15 @@ func (s *MsgSplitter) Feed(chunk []byte) [][]byte {
 		if pktLen == 0 {
 			break
 		}
-		if pktLen < 0 || pktLen > len(s.plainBuf) {
-			if pktLen < 0 {
-				pkt := make([]byte, len(s.plainBuf))
-				copy(pkt, s.plainBuf)
-				packets = append(packets, pkt)
-				s.plainBuf = s.plainBuf[:0]
-			}
+		if pktLen < 0 || pktLen > maxMtprotoPacketLen {
+			pkt := make([]byte, len(s.plainBuf))
+			copy(pkt, s.plainBuf)
+			packets = append(packets, pkt)
+			s.plainBuf = s.plainBuf[:0]
+			s.disabled = true
+			break
+		}
+		if pktLen > len(s.plainBuf) {
 			break
 		}
 
@@ -425,13 +1136,13 @@ func (s *MsgSplitter) nextPacketLen() int {
 				return 0
 			}
 			payloadLen := (uint32(s.plainBuf[1]) | (uint32(s.plainBuf[2]) << 8) | (uint32(s.plainBuf[3]) << 16)) * 4
-			if payloadLen == 0 {
+			if payloadLen == 0 || payloadLen > maxMtprotoPacketLen {
 				return -1
 			}
 			return 4 + int(payloadLen)
 		}
 		payloadLen := uint32(first&0x7f) * 4
-		if payloadLen == 0 {
+		if payloadLen == 0 || payloadLen > maxMtprotoPacketLen {
 			return -1
 		}
 		return 1 + int(payloadLen)
@@ -441,13 +1152,13 @@ func (s *MsgSplitter) nextPacketLen() int {
 			return 0
 		}
 		payloadLen := binary.LittleEndian.Uint32(s.plainBuf[:4]) & 0x7fffffff
-		if payloadLen == 0 {
+		if payloadLen == 0 || payloadLen > maxMtprotoPacketLen {
 			return -1
 		}
 		return 4 + int(payloadLen)
 
 	default:
-		return avail
+		return -1
 	}
 }
 
@@ -522,18 +1233,38 @@ func (s *TgWsServer) buildClientCrypto(prekeyIv []byte, secret []byte) (cipher.S
 	return cltDecryptor, cltEncryptor
 }
 
+func isReservedHandshakePrefix(rnd []byte) bool {
+	if len(rnd) < 8 {
+		return true
+	}
+	if rnd[0] == 0xef {
+		return true
+	}
+	p4 := string(rnd[:4])
+	switch p4 {
+	case "HEAD", "POST", "GET ", "OPTI":
+		return true
+	}
+	if rnd[0] == 0xee && rnd[1] == 0xee && rnd[2] == 0xee && rnd[3] == 0xee {
+		return true
+	}
+	if rnd[0] == 0xdd && rnd[1] == 0xdd && rnd[2] == 0xdd && rnd[3] == 0xdd {
+		return true
+	}
+	if rnd[0] == 0x16 && rnd[1] == 0x03 && rnd[2] == 0x01 && rnd[3] == 0x02 {
+		return true
+	}
+	if binary.BigEndian.Uint32(rnd[4:8]) == 0 {
+		return true
+	}
+	return false
+}
+
 func (s *TgWsServer) generateRelayInit(protoTag uint32, dcIdx int16) ([]byte, cipher.Stream, cipher.Stream) {
 	var rnd [HandshakeLen]byte
 	for {
 		_, _ = rand.Read(rnd[:])
-		if rnd[0] == 0xef {
-			continue
-		}
-		prefix4 := rnd[:4]
-		if string(prefix4) == "HEAD" || string(prefix4) == "POST" || string(prefix4) == "GET " {
-			continue
-		}
-		if binary.BigEndian.Uint32(rnd[4:8]) == 0 {
+		if isReservedHandshakePrefix(rnd[:]) {
 			continue
 		}
 		break
@@ -583,164 +1314,4 @@ func (s *TgWsServer) generateRelayInit(protoTag uint32, dcIdx int16) ([]byte, ci
 	tgEncryptor.XORKeyStream(zero64, zero64)
 
 	return result, tgEncryptor, tgDecryptor
-}
-
-func dialTelegramWsCandidate(targetDomain, targetIp string, useSplit bool, timeout time.Duration) (*websocket.Conn, error) {
-	dialer := websocket.Dialer{
-		ReadBufferSize:  128 * 1024,
-		WriteBufferSize: 128 * 1024,
-		TLSClientConfig: &tls.Config{
-			ServerName:         targetDomain,
-			InsecureSkipVerify: true,
-		},
-		NetDial: func(network, addr string) (net.Conn, error) {
-			dialAddr := addr
-			if targetIp != "" {
-				dialAddr = net.JoinHostPort(targetIp, "443")
-			}
-			raw, err := net.DialTimeout("tcp4", dialAddr, timeout)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := raw.(*net.TCPConn); ok {
-				_ = tc.SetKeepAlive(true)
-				_ = tc.SetKeepAlivePeriod(30 * time.Second)
-				_ = tc.SetNoDelay(true)
-			}
-			if useSplit {
-				return &tlsSplitConn{Conn: raw}, nil
-			}
-			return raw, nil
-		},
-		HandshakeTimeout: timeout,
-		Subprotocols:     []string{"binary"},
-	}
-
-	header := make(http.Header)
-	header.Set("Host", targetDomain)
-	header.Set("Origin", "https://web.telegram.org")
-	header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
-
-	wsUrl := fmt.Sprintf("wss://%s/apiws", targetDomain)
-	conn, _, err := dialer.Dial(wsUrl, header)
-	if err != nil {
-		return nil, err
-	}
-	conn.SetReadLimit(64 * 1024 * 1024)
-	return conn, nil
-}
-
-func (s *TgWsServer) connectUpstreamWs(dc int) (*websocket.Conn, error) {
-	if dc < 1 || dc > 5 {
-		dc = 2
-	}
-
-	// Fast path: reuse verified winning endpoint for this DC
-	s.mu.Lock()
-	cached, hasCached := s.dcWinners[dc]
-	s.mu.Unlock()
-	if hasCached && time.Now().Before(cached.expiresAt) {
-		if conn, err := dialTelegramWsCandidate(cached.domain, cached.ip, cached.useSplit, 3500*time.Millisecond); err == nil {
-			return conn, nil
-		}
-		s.mu.Lock()
-		delete(s.dcWinners, dc)
-		s.mu.Unlock()
-	}
-
-	type wsCand struct {
-		domain   string
-		ip       string
-		useSplit bool
-	}
-
-	primaryDomain := fmt.Sprintf("kws%d.web.telegram.org", dc)
-	altDomain := fmt.Sprintf("kws%d-1.web.telegram.org", dc)
-
-	candidates := make([]wsCand, 0, 8)
-	seen := make(map[string]struct{})
-	addCand := func(domain, ip string, useSplit bool) {
-		key := fmt.Sprintf("%s|%s|%v", domain, ip, useSplit)
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		candidates = append(candidates, wsCand{domain: domain, ip: ip, useSplit: useSplit})
-	}
-
-	// Resolve official Telegram WebSocket gateways via Core v2 DNS resolver
-	if ips, err := dnsLookupAllFunc(primaryDomain); err == nil && len(ips) > 0 {
-		for i, ip := range ips {
-			if i >= 2 {
-				break
-			}
-			addCand(primaryDomain, ip, true)
-			addCand(primaryDomain, ip, false)
-		}
-	} else {
-		// System resolver fallback
-		addCand(primaryDomain, "", true)
-		addCand(primaryDomain, "", false)
-	}
-
-	if ips, err := dnsLookupAllFunc(altDomain); err == nil && len(ips) > 0 {
-		addCand(altDomain, ips[0], true)
-	}
-
-	// Official static Telegram DC IPv4 fallbacks (in case ISP DNS blocks web.telegram.org)
-	for _, fbIp := range tgOfficialFallbackIps[dc] {
-		addCand(primaryDomain, fbIp, true)
-	}
-
-	type raceRes struct {
-		conn *websocket.Conn
-		cand wsCand
-		err  error
-	}
-	resCh := make(chan raceRes, len(candidates))
-	doneCh := make(chan struct{})
-	var winOnce sync.Once
-
-	for _, c := range candidates {
-		go func(cand wsCand) {
-			conn, err := dialTelegramWsCandidate(cand.domain, cand.ip, cand.useSplit, 4500*time.Millisecond)
-			if err != nil {
-				resCh <- raceRes{err: err}
-				return
-			}
-			won := false
-			winOnce.Do(func() {
-				won = true
-				close(doneCh)
-			})
-			if won {
-				resCh <- raceRes{conn: conn, cand: cand}
-				return
-			}
-			_ = conn.Close()
-			resCh <- raceRes{}
-		}(c)
-	}
-
-	var lastErr error
-	for i := 0; i < len(candidates); i++ {
-		r := <-resCh
-		if r.conn != nil {
-			s.mu.Lock()
-			s.dcWinners[dc] = tgWsWinner{
-				domain:    r.cand.domain,
-				ip:        r.cand.ip,
-				useSplit:  r.cand.useSplit,
-				expiresAt: time.Now().Add(10 * time.Minute),
-			}
-			s.mu.Unlock()
-			log.Printf("[TG-WS] Upstream DC%d connected via %s (%s, split=%v)", dc, r.cand.domain, r.cand.ip, r.cand.useSplit)
-			return r.conn, nil
-		}
-		if r.err != nil {
-			lastErr = r.err
-		}
-	}
-
-	return nil, fmt.Errorf("all Telegram WebSocket endpoints failed for DC%d: %w", dc, lastErr)
 }

@@ -26,14 +26,7 @@ func runLiveMtprotoReqPqTest(t *testing.T, addr string, secretHex string, dcIdx 
 	var rnd [HandshakeLen]byte
 	for {
 		_, _ = rand.Read(rnd[:])
-		if rnd[0] == 0xef {
-			continue
-		}
-		p4 := string(rnd[:4])
-		if p4 == "HEAD" || p4 == "POST" || p4 == "GET " {
-			continue
-		}
-		if binary.BigEndian.Uint32(rnd[4:8]) == 0 {
+		if isReservedHandshakePrefix(rnd[:]) {
 			continue
 		}
 		break
@@ -108,7 +101,7 @@ func runLiveMtprotoReqPqTest(t *testing.T, addr string, secretHex string, dcIdx 
 	}
 
 	// Read and decrypt response from real Telegram DC
-	_ = client.SetReadDeadline(time.Now().Add(8 * time.Second))
+	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
 	hdrEnc := make([]byte, 4)
 	if _, err := io.ReadFull(client, hdrEnc); err != nil {
 		t.Fatalf("Telegram DC%d did not reply to req_pq_multi: %v", dcIdx, err)
@@ -138,6 +131,76 @@ func runLiveMtprotoReqPqTest(t *testing.T, addr string, secretHex string, dcIdx 
 	t.Logf("SUCCESS: Real Telegram DC%d replied with valid resPQ (%d bytes, nonce verified!)", dcIdx, respLen)
 }
 
+func TestMsgSplitterAndDcNormalization(t *testing.T) {
+	// 1. DC metadata normalization
+	cases := []struct {
+		raw      int16
+		wantDc   int
+		wantMed  bool
+		wantTest bool
+	}{
+		{2, 2, false, false},
+		{-2, 2, true, false},
+		{-4, 4, true, false},
+		{203, 203, false, false},
+		{-203, 203, true, false},
+		{10002, 2, false, true},
+		{-10002, 2, true, true},
+		{0, 2, false, false},
+	}
+	for _, tc := range cases {
+		dc, med, tst := parseTelegramDc(tc.raw)
+		if dc != tc.wantDc || med != tc.wantMed || tst != tc.wantTest {
+			t.Fatalf("parseTelegramDc(%d) = (%d,%v,%v), want (%d,%v,%v)",
+				tc.raw, dc, med, tst, tc.wantDc, tc.wantMed, tc.wantTest)
+		}
+	}
+
+	// 2. CF proxy domain decoder produces clean .co.uk domains
+	if len(defaultCfProxyDomains) != 20 {
+		t.Fatalf("Expected 20 decoded CF domains, got %d", len(defaultCfProxyDomains))
+	}
+	for _, d := range defaultCfProxyDomains {
+		if len(d) < 8 || d[len(d)-6:] != ".co.uk" {
+			t.Fatalf("Unexpected decoded CF domain: %q", d)
+		}
+	}
+
+	// 3. MsgSplitter multi-packet & fragmented delivery
+	sp := NewMsgSplitter(ProtoTagIntermediate)
+	makeFrame := func(payloadLen int, tag byte) []byte {
+		f := make([]byte, 4+payloadLen)
+		binary.LittleEndian.PutUint32(f[:4], uint32(payloadLen))
+		for i := 4; i < len(f); i++ {
+			f[i] = tag
+		}
+		return f
+	}
+	p1 := makeFrame(8, 0xaa)
+	p2 := makeFrame(12, 0xbb)
+	combined := append(append([]byte(nil), p1...), p2[:7]...)
+	pkts := sp.Feed(combined)
+	if len(pkts) != 1 || !bytes.Equal(pkts[0], p1) {
+		t.Fatalf("Expected 1st complete packet, got %d", len(pkts))
+	}
+	pkts2 := sp.Feed(p2[7:])
+	if len(pkts2) != 1 || !bytes.Equal(pkts2[0], p2) {
+		t.Fatalf("Expected 2nd reassembled packet, got %d", len(pkts2))
+	}
+
+	// 4. MsgSplitter disables cleanly on invalid/zero length
+	bad := []byte{0, 0, 0, 0, 1, 2, 3}
+	badPkts := sp.Feed(bad)
+	if !sp.disabled || len(badPkts) != 1 || !bytes.Equal(badPkts[0], bad) {
+		t.Fatalf("Expected MsgSplitter auto-disable on zero packet length")
+	}
+	passThrough := []byte{9, 8, 7}
+	pt := sp.Feed(passThrough)
+	if len(pt) != 1 || !bytes.Equal(pt[0], passThrough) {
+		t.Fatalf("Expected passthrough after MsgSplitter disabled")
+	}
+}
+
 func TestTgWsServerHandshake(t *testing.T) {
 	port := 21443
 	secretHex := DefaultTgWsSecretHex
@@ -148,8 +211,12 @@ func TestTgWsServerHandshake(t *testing.T) {
 	defer srv.Stop()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	runLiveMtprotoReqPqTest(t, addr, secretHex, 1, ProtoTagPaddedIntermediate)
 	runLiveMtprotoReqPqTest(t, addr, secretHex, 2, ProtoTagIntermediate)
+	runLiveMtprotoReqPqTest(t, addr, secretHex, 3, ProtoTagPaddedIntermediate)
 	runLiveMtprotoReqPqTest(t, addr, secretHex, 4, ProtoTagPaddedIntermediate)
-	// Also test negative media DC (-2) used by Telegram Android for photo/video downloads
+	runLiveMtprotoReqPqTest(t, addr, secretHex, 5, ProtoTagPaddedIntermediate)
+	// Also test negative media DCs (-2, -4) used by Telegram Android for photo/video downloads
 	runLiveMtprotoReqPqTest(t, addr, secretHex, -2, ProtoTagPaddedIntermediate)
+	runLiveMtprotoReqPqTest(t, addr, secretHex, -4, ProtoTagPaddedIntermediate)
 }
