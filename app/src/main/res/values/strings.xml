@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">GoGoDPI</string>
+    <string name="status_connected">Защита включена (GoGoDPI Active)</string>
+    <string name="status_disconnected">Защита отключена</string>
+    <string name="status_connecting">Подключение служб…</string>
+    <string name="qs_tile_on">Активна</string>
+    <string name="qs_tile_off">Выкл</string>
+    <string name="qs_tile_connecting">Подключение…</string>
+</resources>
