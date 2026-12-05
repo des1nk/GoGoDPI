@@ -1,0 +1,20 @@
+# Gradle & Android Studio
+.gradle/
+.idea/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.iml
+*.hprof
+
+# Captures & temporary artifacts
+*.apk
+*.aab
+*.ap_
+*.dex
+*.log
+*.png
+!app/src/main/res/**/*.png
+!docs/screenshots/*.png
+
