@@ -404,22 +404,6 @@ fun GlassCard(
 
     Column(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .liquidGlass(shape, tint = tint, intensity = intensity)
-            .drawBehind {
-                if (isPressed) {
-                    drawRect(Color.White.copy(alpha = 0.12f))
-                } else if (focusAlpha > 0.01f) {
-                    drawRect(Color.White.copy(alpha = 0.075f * focusAlpha))
-                    if (focusColor != Color.White) {
-                        drawRect(focusColor.copy(alpha = 0.10f * focusAlpha))
-                    }
-                }
-            }
-            .border(2.4.dp, focusColor.copy(alpha = focusAlpha), shape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -428,6 +412,22 @@ fun GlassCard(
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onClick()
             }
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .liquidGlass(shape, tint = tint, intensity = intensity)
+            .drawBehind {
+                if (isPressed) {
+                    drawRect(Color.White.copy(alpha = 0.14f))
+                } else if (focusAlpha > 0.01f) {
+                    drawRect(Color.White.copy(alpha = 0.075f * focusAlpha))
+                    if (focusColor != Color.White) {
+                        drawRect(focusColor.copy(alpha = 0.10f * focusAlpha))
+                    }
+                }
+            }
+            .border(2.4.dp, focusColor.copy(alpha = focusAlpha), shape)
             .padding(contentPadding),
         content = content
     )
@@ -657,20 +657,20 @@ fun GlassSegmentedControl(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .clip(CircleShape)
+                            .clickable(interactionSource = interaction, indication = null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(index)
+                            }
                             .graphicsLayer {
                                 scaleX = scale
                                 scaleY = scale
                             }
-                            .clip(CircleShape)
                             .border(
                                 width = 1.8.dp,
                                 color = if (focused) Glass.Cyan else Color.Transparent,
                                 shape = CircleShape
-                            )
-                            .clickable(interactionSource = interaction, indication = null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelect(index)
-                            },
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(label, color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -719,8 +719,12 @@ fun LiquidTabBar(
                     label = "tabIcon"
                 )
                 val bg by animateColorAsState(
-                    targetValue = if (selected) Color.White else Color.Transparent,
-                    animationSpec = tween(160),
+                    targetValue = when {
+                        selected -> Color.White
+                        pressed -> Color.White.copy(alpha = 0.12f)
+                        else -> Color.Transparent
+                    },
+                    animationSpec = tween(140),
                     label = "tabBg"
                 )
                 val color by animateColorAsState(

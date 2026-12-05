@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Refresh
@@ -60,16 +61,22 @@ import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +108,13 @@ import com.gogodpi.app.benchmark.SmartOptimizationResult
 import com.gogodpi.app.model.AppSettingsManager
 import com.gogodpi.app.model.DnsMode
 import com.gogodpi.app.model.UserCustomStrategy
+import com.gogodpi.app.update.AppUpdateManager
+import com.gogodpi.app.update.GitHubReleaseInfo
+import com.gogodpi.app.update.UpdateCheckResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Shared Responsive Liquid Glass Modal Sheet
@@ -1693,6 +1707,383 @@ fun EditCustomStrategyDialog(
                 singleLine = false,
                 monospace = true
             )
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  10. Strictly On-Demand GitHub App Update Dialog
+// ─────────────────────────────────────────────────────────────────────────────
+
+private sealed class UpdateDialogState {
+    data object Checking : UpdateDialogState()
+    data class UpToDate(val currentVersion: String, val latestVersion: String) : UpdateDialogState()
+    data class Available(val currentVersion: String, val release: GitHubReleaseInfo) : UpdateDialogState()
+    data class Downloading(
+        val release: GitHubReleaseInfo,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : UpdateDialogState()
+    data class NeedInstallPermission(val release: GitHubReleaseInfo, val apkFile: File) : UpdateDialogState()
+    data class ReadyToInstall(val release: GitHubReleaseInfo, val apkFile: File) : UpdateDialogState()
+    data class Error(val message: String) : UpdateDialogState()
+}
+
+private fun formatMegabytes(bytes: Long): String {
+    val mb = bytes.toDouble() / (1024.0 * 1024.0)
+    return String.format(Locale.US, "%.1f МБ", mb)
+}
+
+@Composable
+fun AppUpdateDialog(
+    context: Context,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var checkAttempt by remember { mutableIntStateOf(0) }
+    var state by remember { mutableStateOf<UpdateDialogState>(UpdateDialogState.Checking) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(checkAttempt) {
+        state = UpdateDialogState.Checking
+        when (val res = AppUpdateManager.checkForUpdates(context)) {
+            is UpdateCheckResult.UpToDate -> {
+                state = UpdateDialogState.UpToDate(res.currentVersion, res.latestVersion)
+            }
+            is UpdateCheckResult.UpdateAvailable -> {
+                state = UpdateDialogState.Available(res.currentVersion, res.release)
+            }
+            is UpdateCheckResult.Error -> {
+                state = UpdateDialogState.Error(res.message)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            downloadJob?.cancel()
+            downloadJob = null
+        }
+    }
+
+    fun startDownloadAndInstall(release: GitHubReleaseInfo) {
+        downloadJob?.cancel()
+        state = UpdateDialogState.Downloading(release, 0L, release.apkSizeBytes)
+        downloadJob = scope.launch {
+            val res = AppUpdateManager.downloadUpdateApk(context, release) { dl, total ->
+                state = UpdateDialogState.Downloading(release, dl, total)
+            }
+            res.onSuccess { file ->
+                if (AppUpdateManager.canRequestPackageInstalls(context)) {
+                    AppUpdateManager.launchApkInstaller(context, file)
+                    state = UpdateDialogState.ReadyToInstall(release, file)
+                } else {
+                    state = UpdateDialogState.NeedInstallPermission(release, file)
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                state = UpdateDialogState.Error(
+                    err.localizedMessage ?: "Не удалось скачать обновление с GitHub."
+                )
+            }
+        }
+    }
+
+    val (headerIcon, headerColor, subtitleText) = when (val s = state) {
+        is UpdateDialogState.Checking -> Triple(Icons.Default.Refresh, Glass.Cyan, "Сверка версии с GitHub")
+        is UpdateDialogState.UpToDate -> Triple(Icons.Default.Check, Glass.Green, "Текущая версия v${s.currentVersion}")
+        is UpdateDialogState.Available -> Triple(Icons.Default.CloudDownload, Glass.Green, "Найдена новая версия на GitHub")
+        is UpdateDialogState.Downloading -> Triple(Icons.Default.CloudDownload, Glass.Cyan, "Загрузка ${s.release.apkName}")
+        is UpdateDialogState.NeedInstallPermission -> Triple(Icons.Default.SystemUpdate, Glass.Orange, "Требуется разрешение на установку")
+        is UpdateDialogState.ReadyToInstall -> Triple(Icons.Default.SystemUpdate, Glass.Green, "Файл готов к установке")
+        is UpdateDialogState.Error -> Triple(Icons.Default.Close, Glass.Red, "Проверка обновлений")
+    }
+
+    GlassModalSheet(
+        title = "Обновление GoGoDPI",
+        subtitle = subtitleText,
+        icon = headerIcon,
+        iconColor = headerColor,
+        onDismiss = {
+            downloadJob?.cancel()
+            onDismiss()
+        },
+        footer = {
+            when (val s = state) {
+                is UpdateDialogState.Checking -> {
+                    GlassButton(
+                        text = "Закрыть",
+                        style = GlassButtonStyle.Plain,
+                        accent = Glass.Secondary,
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                is UpdateDialogState.UpToDate -> {
+                    GlassButton(
+                        text = "Закрыть",
+                        accent = Glass.Green,
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                is UpdateDialogState.Available -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassButton(
+                            text = "Позже",
+                            style = GlassButtonStyle.Plain,
+                            accent = Glass.Secondary,
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassButton(
+                            text = "Установить обновление",
+                            accent = Glass.Green,
+                            onClick = { startDownloadAndInstall(s.release) },
+                            modifier = Modifier.weight(1.45f)
+                        )
+                    }
+                }
+                is UpdateDialogState.Downloading -> {
+                    GlassButton(
+                        text = "Отмена",
+                        style = GlassButtonStyle.Plain,
+                        accent = Glass.Red,
+                        onClick = {
+                            downloadJob?.cancel()
+                            downloadJob = null
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                is UpdateDialogState.NeedInstallPermission -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassButton(
+                            text = "Разрешить установку",
+                            style = GlassButtonStyle.Plain,
+                            accent = Glass.Orange,
+                            onClick = { AppUpdateManager.openInstallPermissionSettings(context) },
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        GlassButton(
+                            text = "Установить",
+                            accent = Glass.Green,
+                            onClick = {
+                                if (AppUpdateManager.canRequestPackageInstalls(context)) {
+                                    AppUpdateManager.launchApkInstaller(context, s.apkFile)
+                                    state = UpdateDialogState.ReadyToInstall(s.release, s.apkFile)
+                                } else {
+                                    AppUpdateManager.openInstallPermissionSettings(context)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                is UpdateDialogState.ReadyToInstall -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassButton(
+                            text = "Закрыть",
+                            style = GlassButtonStyle.Plain,
+                            accent = Glass.Secondary,
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassButton(
+                            text = "Открыть установщик",
+                            accent = Glass.Green,
+                            onClick = { AppUpdateManager.launchApkInstaller(context, s.apkFile) },
+                            modifier = Modifier.weight(1.35f)
+                        )
+                    }
+                }
+                is UpdateDialogState.Error -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassButton(
+                            text = "Закрыть",
+                            style = GlassButtonStyle.Plain,
+                            accent = Glass.Secondary,
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassButton(
+                            text = "Повторить",
+                            accent = Glass.Cyan,
+                            onClick = { checkAttempt++ },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    ) {
+        when (val s = state) {
+            is UpdateDialogState.Checking -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = Glass.Cyan,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Text(
+                        text = "Проверяем обновления на GitHub…",
+                        color = Glass.Label,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            is UpdateDialogState.UpToDate -> {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = Glass.RowShape,
+                    tint = Glass.Green.copy(alpha = 0.12f),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Обновлений не найдено",
+                            color = Glass.Green,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Вы используете последнюю версию GoGoDPI (v${s.currentVersion}).",
+                            color = Glass.Label,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+            }
+            is UpdateDialogState.Available -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GlassBadge("v${s.currentVersion} → v${s.release.normalizedVersion}", Glass.Green)
+                        if (s.release.apkSizeBytes > 0L) {
+                            GlassBadge(formatMegabytes(s.release.apkSizeBytes), Glass.Cyan)
+                        }
+                    }
+
+                    Text(
+                        text = s.release.title,
+                        color = Glass.Label,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    if (s.release.releaseNotes.isNotBlank()) {
+                        GlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            tint = Glass.SurfaceRecessed,
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Text(
+                                text = s.release.releaseNotes,
+                                color = Glass.Secondary,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    }
+                }
+            }
+            is UpdateDialogState.Downloading -> {
+                val frac = if (s.totalBytes > 0L) {
+                    (s.downloadedBytes.toFloat() / s.totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val progressText = if (s.totalBytes > 0L) {
+                    "Скачивание ${s.release.apkName}: ${formatMegabytes(s.downloadedBytes)} / ${formatMegabytes(s.totalBytes)}"
+                } else {
+                    "Скачивание ${s.release.apkName}: ${formatMegabytes(s.downloadedBytes)}"
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    GlassProgressBar(progress = frac, statusText = progressText)
+                    Text(
+                        text = "После завершения загрузки откроется системный установщик Android.",
+                        color = Glass.Secondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            is UpdateDialogState.NeedInstallPermission -> {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = Glass.RowShape,
+                    tint = Glass.Orange.copy(alpha = 0.14f),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Разрешите установку обновлений",
+                            color = Glass.Orange,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "APK версии v${s.release.normalizedVersion} уже скачан. Включите разрешение «Установка из этого источника» для GoGoDPI и нажмите «Установить».",
+                            color = Glass.Label,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+            }
+            is UpdateDialogState.ReadyToInstall -> {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = Glass.RowShape,
+                    tint = Glass.Green.copy(alpha = 0.12f),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = "Запущен системный установщик для GoGoDPI v${s.release.normalizedVersion}. Подтвердите обновление в окне Android.",
+                        color = Glass.Label,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+            is UpdateDialogState.Error -> {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = Glass.RowShape,
+                    tint = Glass.Red.copy(alpha = 0.14f),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = s.message,
+                        color = Glass.Label,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
         }
     }
 }

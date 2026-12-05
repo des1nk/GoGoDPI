@@ -81,7 +81,6 @@ import androidx.compose.ui.unit.sp
 import com.gogodpi.app.model.AppSettingsManager
 import com.gogodpi.app.ui.AppLayoutProfile
 import com.gogodpi.app.ui.ChihuahuaMascot
-import com.gogodpi.app.ui.CoreV2StatsSnapshot
 import com.gogodpi.app.ui.Glass
 import com.gogodpi.app.ui.GlassBadge
 import com.gogodpi.app.ui.GlassButton
@@ -91,6 +90,7 @@ import com.gogodpi.app.ui.GlassIconBadge
 import com.gogodpi.app.ui.GlassProgressBar
 import com.gogodpi.app.ui.LivePulseDot
 import com.gogodpi.app.ui.SonarPulseRings
+import com.gogodpi.app.ui.rememberCoreV2Telemetry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -106,7 +106,6 @@ fun DashboardTab(
     connectedSinceMs: Long?,
     activeTitle: String,
     backupTitle: String,
-    telemetry: CoreV2StatsSnapshot,
     isTesting: Boolean,
     isSmartOptimizing: Boolean,
     testProgress: Float,
@@ -125,17 +124,6 @@ fun DashboardTab(
     onOpenSplitTunnel: () -> Unit,
     onOpenWatchdog: () -> Unit
 ) {
-    val uptimeSec by produceState(initialValue = 0L, isRunning, connectedSinceMs) {
-        if (isRunning && connectedSinceMs != null) {
-            while (true) {
-                value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
-                delay(1000L)
-            }
-        } else {
-            value = 0L
-        }
-    }
-
     val dnsLabel = remember(settingsVersion) { settings.dnsMode.shortTitle }
     val mtuLabel = remember(settingsVersion) { "${settings.vpnMtu} B" }
     val lanBypass = remember(settingsVersion) { settings.bypassLan }
@@ -164,8 +152,7 @@ fun DashboardTab(
                     isRunning = isRunning,
                     isConnecting = isConnecting,
                     connectedSinceMs = connectedSinceMs,
-                    uptimeSec = uptimeSec,
-                    telemetry = telemetry,
+                    isTv = uiProfile.isTv,
                     orbSize = if (uiProfile.isTv) 162.dp else 144.dp,
                     focusRequester = heroFocusRequester,
                     railFocusRequester = railFocusRequester,
@@ -238,8 +225,7 @@ fun DashboardTab(
                     isRunning = isRunning,
                     isConnecting = isConnecting,
                     connectedSinceMs = connectedSinceMs,
-                    uptimeSec = uptimeSec,
-                    telemetry = telemetry,
+                    isTv = false,
                     orbSize = 148.dp,
                     focusRequester = heroFocusRequester,
                     railFocusRequester = null,
@@ -295,8 +281,7 @@ private fun ObsidianHeroCard(
     isRunning: Boolean,
     isConnecting: Boolean,
     connectedSinceMs: Long?,
-    uptimeSec: Long,
-    telemetry: CoreV2StatsSnapshot,
+    isTv: Boolean,
     orbSize: Dp,
     focusRequester: FocusRequester,
     railFocusRequester: FocusRequester?,
@@ -338,12 +323,9 @@ private fun ObsidianHeroCard(
                         letterSpacing = 0.9.sp
                     )
                 }
-                Text(
-                    text = if (isRunning && connectedSinceMs != null) formatDurationHms(uptimeSec) else "Core v2",
-                    color = Glass.Secondary,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium
+                UptimeBadgeText(
+                    isRunning = isRunning,
+                    connectedSinceMs = connectedSinceMs
                 )
             }
 
@@ -388,7 +370,8 @@ private fun ObsidianHeroCard(
                     text = when {
                         isConnecting -> "Запускаем обход DPI и локальный туннель…"
                         isRunning -> "Автообход ТСПУ и мёртвых IP работает в фоне"
-                        else -> "Нажмите OK на сфере для мгновенного старта"
+                        isTv -> "Нажмите OK на сфере для мгновенного старта"
+                        else -> "Нажмите на сферу для мгновенного старта"
                     },
                     color = Glass.Secondary,
                     fontSize = 12.sp,
@@ -396,47 +379,83 @@ private fun ObsidianHeroCard(
                 )
             }
 
-            // Bottom 3 Live Service Traffic Lights
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val ipFixes = telemetry.ipFailoverRecovered + telemetry.deadIpBypassed
-                ServiceTrafficPill(
-                    name = "YouTube 4K",
-                    status = when {
-                        isConnecting -> "…"
-                        isRunning && telemetry.tlsDesynced > 0 -> "${telemetry.tlsDesynced} TLS"
-                        isRunning -> "Готов"
-                        else -> "—"
-                    },
-                    isOnline = isRunning,
-                    modifier = Modifier.weight(1f)
-                )
-                ServiceTrafficPill(
-                    name = "Превью",
-                    status = when {
-                        isConnecting -> "…"
-                        isRunning && ipFixes > 0 -> "OK · +$ipFixes"
-                        isRunning -> "OK"
-                        else -> "—"
-                    },
-                    isOnline = isRunning,
-                    modifier = Modifier.weight(1f)
-                )
-                ServiceTrafficPill(
-                    name = "Discord",
-                    status = when {
-                        isConnecting -> "…"
-                        isRunning && telemetry.udpFakesSent > 0 -> "UDP OK"
-                        isRunning -> "Готов"
-                        else -> "—"
-                    },
-                    isOnline = isRunning,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            // Bottom 3 Live Service Traffic Lights (isolated telemetry recomposition scope)
+            ServiceTrafficLightsRow(
+                isRunning = isRunning,
+                isConnecting = isConnecting
+            )
         }
+    }
+}
+
+@Composable
+private fun UptimeBadgeText(
+    isRunning: Boolean,
+    connectedSinceMs: Long?
+) {
+    val uptimeSec by produceState(initialValue = 0L, isRunning, connectedSinceMs) {
+        if (isRunning && connectedSinceMs != null) {
+            while (true) {
+                value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        } else {
+            value = 0L
+        }
+    }
+    Text(
+        text = if (isRunning && connectedSinceMs != null) formatDurationHms(uptimeSec) else "Core v2",
+        color = Glass.Secondary,
+        fontSize = 12.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Medium
+    )
+}
+
+@Composable
+private fun ServiceTrafficLightsRow(
+    isRunning: Boolean,
+    isConnecting: Boolean
+) {
+    val telemetry by rememberCoreV2Telemetry(isRunning = isRunning)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val ipFixes = telemetry.ipFailoverRecovered + telemetry.deadIpBypassed
+        ServiceTrafficPill(
+            name = "YouTube 4K",
+            status = when {
+                isConnecting -> "…"
+                isRunning && telemetry.tlsDesynced > 0 -> "${telemetry.tlsDesynced} TLS"
+                isRunning -> "Готов"
+                else -> "—"
+            },
+            isOnline = isRunning,
+            modifier = Modifier.weight(1f)
+        )
+        ServiceTrafficPill(
+            name = "Превью",
+            status = when {
+                isConnecting -> "…"
+                isRunning && ipFixes > 0 -> "OK · +$ipFixes"
+                isRunning -> "OK"
+                else -> "—"
+            },
+            isOnline = isRunning,
+            modifier = Modifier.weight(1f)
+        )
+        ServiceTrafficPill(
+            name = "Discord",
+            status = when {
+                isConnecting -> "…"
+                isRunning && telemetry.udpFakesSent > 0 -> "UDP OK"
+                isRunning -> "Готов"
+                else -> "—"
+            },
+            isOnline = isRunning,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -550,11 +569,6 @@ private fun ObsidianPowerMascotOrb(
         Box(
             modifier = Modifier
                 .size(orbSize)
-                .graphicsLayer {
-                    val s = pressScaleState.value * (breathState?.value ?: 1f)
-                    scaleX = s
-                    scaleY = s
-                }
                 .focusRequester(focusRequester)
                 .then(
                     if (railFocusRequester != null) {
@@ -565,6 +579,26 @@ private fun ObsidianPowerMascotOrb(
                     contentDescription = if (isRunning) "Выключить защиту" else "Включить защиту"
                 }
                 .clip(CircleShape)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    role = Role.Button
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    scope.launch {
+                        earWiggle = 1f
+                        delay(160)
+                        earWiggle = -0.6f
+                        delay(160)
+                        earWiggle = 0f
+                    }
+                    onClick()
+                }
+                .graphicsLayer {
+                    val s = pressScaleState.value * (breathState?.value ?: 1f)
+                    scaleX = s
+                    scaleY = s
+                }
                 .drawWithCache {
                     val g = glowState.value
                     val orbFill = Brush.radialGradient(
@@ -588,22 +622,7 @@ private fun ObsidianPowerMascotOrb(
                         }
                     ),
                     CircleShape
-                )
-                .clickable(
-                    interactionSource = interaction,
-                    indication = null,
-                    role = Role.Button
-                ) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    scope.launch {
-                        earWiggle = 1f
-                        delay(160)
-                        earWiggle = -0.6f
-                        delay(160)
-                        earWiggle = 0f
-                    }
-                    onClick()
-                },
+                ),
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {

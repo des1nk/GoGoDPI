@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Text
@@ -76,7 +77,7 @@ private val SettingsCategories = listOf(
     SettingsCategoryMeta("Запуск и фон", "Запуск", "Автостарт, батарея"),
     SettingsCategoryMeta("Сеть и DNS", "Сеть", "DNS, MTU, LAN, YT-WS"),
     SettingsCategoryMeta("Защита и Watchdog", "Защита", "Автосмена, туннель"),
-    SettingsCategoryMeta("Telegram и Отчёт", "Telegram", "Прокси, отчёт, версия")
+    SettingsCategoryMeta("Telegram и Отчёт", "Telegram", "Прокси, отчёт, обновления")
 )
 
 @Composable
@@ -97,7 +98,8 @@ fun SettingsTab(
     onOpenBattery: () -> Unit,
     onOpenTelegramProxy: () -> Unit,
     onCopyReport: () -> Unit,
-    onAddQuickSettingsTile: (() -> Unit)? = null
+    onAddQuickSettingsTile: (() -> Unit)? = null,
+    onCheckUpdates: () -> Unit
 ) {
     var selectedCategory by rememberSaveable { mutableIntStateOf(1) } // Default to Сеть и DNS
     val rightPaneFocus = remember { FocusRequester() }
@@ -289,6 +291,15 @@ fun SettingsTab(
                             iconColor = Glass.Blue,
                             showChevron = false,
                             onClick = onCopyReport
+                        )
+                        GlassDivider()
+                        GlassListRow(
+                            title = "Проверить наличие обновлений",
+                            subtitle = "Сверка с последним релизом на GitHub",
+                            icon = Icons.Default.SystemUpdate,
+                            iconColor = Glass.Green,
+                            value = appVersion,
+                            onClick = onCheckUpdates
                         )
                     }
 

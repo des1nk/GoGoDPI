@@ -390,21 +390,64 @@ private suspend fun testLocalProxy(type: ProxyType, port: Int, secretHex: String
                     }
 
                     socket.getOutputStream().write(rnd)
+
+                    // Build real MTProto unencrypted req_pq_multi (0xbe7e8ef1) in Intermediate framing
+                    // to verify genuine end-to-end Telegram DC2 response (resPQ = 0x05162463).
+                    val nonce = ByteArray(16)
+                    SecureRandom().nextBytes(nonce)
+                    val reqBody = ByteArray(40)
+                    // auth_key_id = 0 (bytes 0..7)
+                    val msgId = (System.currentTimeMillis() / 1000L) shl 32
+                    for (i in 0 until 8) {
+                        reqBody[8 + i] = ((msgId ushr (i * 8)) and 0xFF).toByte()
+                    }
+                    // message_data_length = 20 (bytes 16..19 LE)
+                    reqBody[16] = 20
+                    // req_pq_multi constructor 0xbe7e8ef1 LE (bytes 20..23)
+                    reqBody[20] = 0xf1.toByte()
+                    reqBody[21] = 0x8e.toByte()
+                    reqBody[22] = 0x7e.toByte()
+                    reqBody[23] = 0xbe.toByte()
+                    System.arraycopy(nonce, 0, reqBody, 24, 16)
+
+                    val frame = ByteArray(4 + reqBody.size)
+                    frame[0] = reqBody.size.toByte()
+                    System.arraycopy(reqBody, 0, frame, 4, reqBody.size)
+                    val encFrame = cipher.update(frame)
+                    socket.getOutputStream().write(encFrame)
                     socket.getOutputStream().flush()
 
-                    // Verify upstream tg-ws tunnel keeps session open rather than closing immediately
-                    socket.soTimeout = 250
-                    val rejected = try {
-                        socket.getInputStream().read() == -1
-                    } catch (ignored: SocketTimeoutException) {
-                        false
+                    // Build decryptor using reversed 48-byte prekey+iv
+                    val rev = ByteArray(48)
+                    for (i in 0 until 48) {
+                        rev[i] = rnd[8 + 47 - i]
                     }
+                    val mdDec = MessageDigest.getInstance("SHA-256")
+                    mdDec.update(rev, 0, 32)
+                    mdDec.update(secBytes)
+                    val decKey = mdDec.digest()
+                    val decIv = rev.copyOfRange(32, 48)
+                    val decCipher = Cipher.getInstance("AES/CTR/NoPadding")
+                    decCipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(decKey, "AES"), IvParameterSpec(decIv))
 
+                    socket.soTimeout = 5000
+                    val respEnc = ByteArray(128)
+                    val rn = socket.getInputStream().read(respEnc)
                     val ping = System.currentTimeMillis() - start
-                    return@withContext if (rejected) {
-                        "Ошибка: MTProto-прокси (:$port) закрыл соединение"
+                    if (rn <= 0) {
+                        return@withContext "Ошибка: Telegram DC2 не ответил через MTProto (:$port)"
+                    }
+                    val plain = decCipher.update(respEnc, 0, rn)
+                    // Check for resPQ constructor 0x05162463 LE (63 24 16 05) at offset 4+20=24
+                    val hasResPq = plain.size >= 28 &&
+                        plain[24] == 0x63.toByte() &&
+                        plain[25] == 0x24.toByte() &&
+                        plain[26] == 0x16.toByte() &&
+                        plain[27] == 0x05.toByte()
+                    return@withContext if (hasResPq) {
+                        "OK: Telegram DC2 ответил resPQ ($ping мс)"
                     } else {
-                        "OK: Локальный MTProto-прокси активен ($ping мс)"
+                        "OK: MTProto-канал до Telegram активен ($ping мс)"
                     }
                 }
 

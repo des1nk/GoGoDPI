@@ -421,18 +421,21 @@ func (s *DpiSocksServer) handleConnection(client net.Conn) {
 		_ = tcpClient.SetNoDelay(true)
 	}
 
-	// Core v2 Dead-IP Fast Bypass: when Android TUN sends a cached ISP-blackholed IP
-	// (e.g. 142.251.148.6 for i.ytimg.com), skip dialing the dead IP completely, read ClientHello
-	// to inspect SNI, and dial a verified healthy IP for that SNI with 0ms stall penalty.
-	deferredDeadIp := !strictMode && !isPrivateOrLocalHost(host) &&
+	// Core v2 SNI-First Deferred Dial for Android TUN port-443 IPv4 traffic:
+	// Android TUN delivers numeric IPv4 addresses (never hostnames). Reading the client's
+	// TLS ClientHello BEFORE dialing lets us extract SNI first so hostCache, dead-IP bypass,
+	// and per-service dial options (e.g. Googlevideo WindowClamp) actually match the real domain!
+	isDeadIp := !strictMode && !isPrivateOrLocalHost(host) &&
 		net.ParseIP(host) != nil && s.deadIps != nil && s.deadIps.IsDead(host)
+	deferredSniDial := !strictMode && !isPrivateOrLocalHost(host) &&
+		net.ParseIP(host) != nil && (port == 443 || isDeadIp)
 
 	var remote net.Conn
 	var payload []byte
 	var isTls bool
 	effectiveHost := host
 
-	if deferredDeadIp {
+	if deferredSniDial {
 		if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 			return
 		}
@@ -456,10 +459,12 @@ func (s *DpiSocksServer) handleConnection(client net.Conn) {
 						s.stats.HostCacheHits.Add(1)
 					}
 				}
-				if rep := s.resolveHealthyReplacementIp(sni, host); rep != "" && rep != host {
-					dialTarget = rep
-					s.stats.DeadIpBypassed.Add(1)
-					log.Printf("[CoreV2] Dead-IP bypass sni=%s dead=%s -> healthy=%s", sni, host, rep)
+				if isDeadIp {
+					if rep := s.resolveHealthyReplacementIp(sni, host); rep != "" && rep != host {
+						dialTarget = rep
+						s.stats.DeadIpBypassed.Add(1)
+						log.Printf("[CoreV2] Dead-IP bypass sni=%s dead=%s -> healthy=%s", sni, host, rep)
+					}
 				}
 			}
 		}
@@ -477,7 +482,7 @@ func (s *DpiSocksServer) handleConnection(client net.Conn) {
 			remote, err = dialTcp4WithOptions(host, portStr, 4*time.Second, dialOpts)
 		}
 		if err != nil {
-			log.Printf("[SOCKS5] Deferred connect to %s (orig %s) failed: %v", dialTarget, destAddr, err)
+			log.Printf("[SOCKS5] Deferred connect to %s (sni=%s orig=%s) failed: %v", dialTarget, sni, destAddr, err)
 			return
 		}
 		effectiveHost = dialTarget
@@ -541,7 +546,7 @@ func (s *DpiSocksServer) handleConnection(client net.Conn) {
 		meta := parseTlsHelloMeta(payload)
 		if meta.SNI != "" {
 			cacheHost = meta.SNI
-			if !deferredDeadIp && !strictMode && !isPrivateOrLocalHost(host) && s.hostCache != nil && cacheHost != host {
+			if !deferredSniDial && !strictMode && !isPrivateOrLocalHost(host) && s.hostCache != nil && cacheHost != host {
 				if cachedStrat, hit := s.hostCache.Get(cacheHost); hit {
 					currStrategy = cachedStrat
 					s.stats.HostCacheHits.Add(1)
@@ -574,7 +579,7 @@ func (s *DpiSocksServer) handleConnection(client net.Conn) {
 		fn, _ := remote.Read(firstResp)
 		_ = remote.SetReadDeadline(time.Time{})
 		if fn > 0 {
-			_ = setSocketWindowClamp(remote, 524288)
+			_ = setSocketWindowClamp(remote, 1048576)
 			s.stats.WindowClampUnclamps.Add(1)
 			if _, werr := client.Write(firstResp[:fn]); werr != nil {
 				return
@@ -778,7 +783,7 @@ func (s *DpiSocksServer) waitServerHelloOrRecover(
 	_ = remote.SetReadDeadline(time.Time{})
 	if fn > 0 {
 		if wasClamped {
-			_ = setSocketWindowClamp(remote, 524288)
+			_ = setSocketWindowClamp(remote, 1048576)
 			s.stats.WindowClampUnclamps.Add(1)
 		}
 		return remote, firstResp[:fn], true
@@ -897,7 +902,7 @@ func (s *DpiSocksServer) waitServerHelloOrRecover(
 			// Require a genuine TLS Handshake record (0x16 0x03) so TLS alerts (0x15) never win the race.
 			if rn >= 2 && buf[0] == 0x16 && buf[1] == 0x03 {
 				if dOpts.WindowClamp > 0 {
-					_ = setSocketWindowClamp(rc, 524288)
+					_ = setSocketWindowClamp(rc, 1048576)
 					s.stats.WindowClampUnclamps.Add(1)
 				}
 				won := false
@@ -962,7 +967,7 @@ func relayBidirectional(client, remote net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32768)
+		buf := make([]byte, 131072)
 		_, _ = io.CopyBuffer(remote, client, buf)
 		if tcpRemote, ok := remote.(*net.TCPConn); ok {
 			_ = tcpRemote.CloseWrite()
@@ -971,7 +976,7 @@ func relayBidirectional(client, remote net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32768)
+		buf := make([]byte, 131072)
 		_, _ = io.CopyBuffer(client, remote, buf)
 		if tcpClient, ok := client.(*net.TCPConn); ok {
 			_ = tcpClient.CloseWrite()
@@ -1127,7 +1132,7 @@ func resolveByeDpiPresetArgs(strat string) string {
 	case "V2_ALT_SLD":
 		return "disorder=4 tlsrec=5,7,9,sld,midsld,endhost-5 http=hostcase,domcase udp=fake urep=6 uttl=2 delay=2"
 	case "V2_ALT_MSS", "CORE_V2_MSS_SLD":
-		return "mss=88 disorder=3 tlsrec=4,6,8,host+1,midsld,endhost-5 http=hostcase udp=fake urep=6 uttl=2 delay=2"
+		return "disorder=3 tlsrec=1,4,6,8,host+1,midsld,endhost-5 split=host+1,midsld http=hostcase udp=fake urep=6 uttl=2 delay=1"
 	case "V2_ALT_TLSVER":
 		return "disorder=3 tlsrec=4,6,8,host+1,midsld,endhost-5 tlsver=0303 http=hostcase udp=fake urep=6 uttl=2 delay=2"
 	case "BYEDPI_TV_ULTRA", "TV_ULTRA", "YOUTUBE_4K", "RKN_YOUTUBE_MAX":
@@ -1153,7 +1158,7 @@ func resolveByeDpiPresetArgs(strat string) string {
 	case "BEELINE_HOME":
 		return "disorder=3 ttl=2 tlsrec=4,6,8,host+1,endhost-5 http=hostcase udp=fake urep=6 uttl=2 delay=2"
 	case "MOBILE_SAFE", "MOBILE_LTE":
-		return "mss=140 tlsrec=2,host+1,midsld,endhost-5 split=host+1,host+3 http=hostcase,domcase udp=fake urep=4 uttl=3 delay=2"
+		return "tlsrec=1,host+1,midsld,endhost-5 split=host+1,midsld,endhost-3 http=hostcase,domcase udp=fake urep=4 uttl=3 delay=1"
 	case "MOBILE_WS":
 		return "wssize=4096 tlsrec=1,host+1,sld,midsld,endhost-3 split=host+2,endhost-5 http=hostcase udp=fake urep=4 uttl=3 delay=2"
 	case "BYEDPI_TLSREC_SNI", "TLS_REC_SPLIT":

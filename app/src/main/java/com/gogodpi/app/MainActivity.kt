@@ -91,6 +91,7 @@ import com.gogodpi.app.model.DpiStrategy
 import com.gogodpi.app.model.UserCustomStrategy
 import com.gogodpi.app.service.GoGoQuickSettingsTileService
 import com.gogodpi.app.service.GoGoVpnService
+import com.gogodpi.app.ui.AppUpdateDialog
 import com.gogodpi.app.ui.BatteryOptimizationDialog
 import com.gogodpi.app.ui.CreateCustomStrategyDialog
 import com.gogodpi.app.ui.DnsSelectionDialog
@@ -122,7 +123,6 @@ import com.gogodpi.app.ui.screens.SettingsTab
 import com.gogodpi.app.ui.screens.StrategyTab
 import com.gogodpi.app.ui.screens.TelegramProxyDialog
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -440,7 +440,6 @@ fun MainAppScreen(
             GlassTab("Монитор", Icons.Default.MonitorHeart)
         )
     }
-    val telemetry by rememberCoreV2Telemetry(isRunning = isRunning)
 
     var showTelegramProxyDialog by remember { mutableStateOf(false) }
     var showTargetDialog by remember { mutableStateOf(false) }
@@ -449,6 +448,7 @@ fun MainAppScreen(
     var showWatchdogDialog by remember { mutableStateOf(false) }
     var showMtuDialog by remember { mutableStateOf(false) }
     var showBatteryDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
     var showSynthesizedDialog by remember { mutableStateOf<CustomSynthesizedConfig?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf<UserCustomStrategy?>(null) }
@@ -495,11 +495,13 @@ fun MainAppScreen(
     }
 
     LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(180)
-        runCatching { heroFocusRequester.requestFocus() }
-        kotlinx.coroutines.delay(280)
-        if (selectedTabIndex == 0) {
+        if (layout.isTv) {
+            kotlinx.coroutines.delay(180)
             runCatching { heroFocusRequester.requestFocus() }
+            kotlinx.coroutines.delay(280)
+            if (selectedTabIndex == 0) {
+                runCatching { heroFocusRequester.requestFocus() }
+            }
         }
 
         if (settings.autoConnectOnOpen && !isRunning) {
@@ -631,8 +633,18 @@ fun MainAppScreen(
     @OptIn(ExperimentalComposeUiApi::class)
     @Composable
     fun TabSlot(tabIndex: Int, content: @Composable () -> Unit) {
-        if (tabIndex !in mountedTabs.value) return
         val isActive = activeScreenKey == tabIndex
+        if (!layout.isWide) {
+            // On touch smartphones, mount strictly the active tab so hidden tabs can never
+            // intercept touch hit-testing, steal focus, or waste background recompositions.
+            if (isActive) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    content()
+                }
+            }
+            return
+        }
+        if (tabIndex !in mountedTabs.value) return
         val tabAlpha by animateFloatAsState(
             targetValue = if (isActive) 1f else 0f,
             animationSpec = tween(durationMillis = if (isActive) 110 else 60, easing = FastOutSlowInEasing),
@@ -660,8 +672,7 @@ fun MainAppScreen(
         // ── 1. Deep Obsidian + Dynamic Ambient Glow Background ──────────────
         LiquidBackground(
             accent = stateAccent,
-            energy = if (isRunning || isConnecting) 1f else 0.4f,
-            modifier = if (layout.isTv) Modifier else Modifier.haze(state = hazeState)
+            energy = if (isRunning || isConnecting) 1f else 0.4f
         )
 
         // ── 2. Structured Column: Dedicated Header + Clipped Content + Dock ─
@@ -789,7 +800,6 @@ fun MainAppScreen(
                         connectedSinceMs = connectedSinceMs,
                         activeTitle = activeTitle,
                         backupTitle = backupTitle,
-                        telemetry = telemetry,
                         isTesting = isTesting,
                         isSmartOptimizing = isSmartOptimizing,
                         testProgress = testProgress,
@@ -872,15 +882,17 @@ fun MainAppScreen(
                         onOpenBattery = { showBatteryDialog = true },
                         onOpenTelegramProxy = { showTelegramProxyDialog = true },
                         onCopyReport = { onCopyText(GoGoVpnService.getAllLogsText()) },
-                        onAddQuickSettingsTile = onAddQuickSettingsTile
+                        onAddQuickSettingsTile = onAddQuickSettingsTile,
+                        onCheckUpdates = { showUpdateDialog = true }
                     )
                 }
 
                 TabSlot(3) {
                     val logs by GoGoVpnService.logFlow.collectAsState()
+                    val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
                     DiagnosticsTab(
                         logs = logs,
-                        telemetry = telemetry,
+                        telemetry = diagTelemetry,
                         isRunning = isRunning,
                         uiProfile = layout,
                         contentPadding = screenPadding,
@@ -1026,6 +1038,13 @@ fun MainAppScreen(
                     showBatteryDialog = false
                     settingsVersion++
                 }
+            )
+        }
+
+        if (showUpdateDialog) {
+            AppUpdateDialog(
+                context = context,
+                onDismiss = { showUpdateDialog = false }
             )
         }
 

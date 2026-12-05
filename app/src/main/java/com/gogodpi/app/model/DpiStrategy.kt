@@ -38,10 +38,10 @@ enum class DpiStrategy(
         rawArgs = "disorder=4 tlsrec=5,7,9,sld,midsld,endhost-5 http=hostcase,domcase udp=fake urep=6 uttl=2 delay=2"
     ),
     V2_ALT_MSS(
-        title = "Core v2 ALT4 (MSS 88 + Disorder)",
-        description = "Сжатие TCP MSS до 88 байт на этапе SYN + disorder и TLS-записи против глубокой буферизации",
+        title = "Core v2 ALT4 (Turbo Multi-Split)",
+        description = "Скоростной каскад TLS-записей + disorder 3B и точный разрез midsld без ограничения MSS",
         category = "Универсальные",
-        rawArgs = "mss=88 disorder=3 tlsrec=4,6,8,host+1,midsld,endhost-5 http=hostcase udp=fake urep=6 uttl=2 delay=2"
+        rawArgs = "disorder=3 tlsrec=1,4,6,8,host+1,midsld,endhost-5 split=host+1,midsld http=hostcase udp=fake urep=6 uttl=2 delay=1"
     ),
     V2_ALT_TLSVER(
         title = "Core v2 ALT5 (TLS 1.2 Rec)",
@@ -128,10 +128,10 @@ enum class DpiStrategy(
         rawArgs = "disorder=3 ttl=2 tlsrec=4,6,8,host+1,endhost-5 http=hostcase udp=fake urep=6 uttl=2 delay=2"
     ),
     MOBILE_LTE(
-        title = "Мобильный 4G / LTE (MSS 140)",
-        description = "Безопасная multi-TLS фрагментация + MSS 140 без жёсткого TTL для МТС, МегаФон, Билайн и T2",
+        title = "Мобильный 4G / 5G Turbo",
+        description = "Быстрая multi-TLS фрагментация по midsld без TTL и без сжатия MSS для МТС, МегаФон, Билайн и T2",
         category = "Провайдеры",
-        rawArgs = "mss=140 tlsrec=2,host+1,midsld,endhost-5 split=host+1,host+3 http=hostcase,domcase udp=fake urep=4 uttl=3 delay=2"
+        rawArgs = "tlsrec=1,host+1,midsld,endhost-5 split=host+1,midsld,endhost-3 http=hostcase,domcase udp=fake urep=4 uttl=3 delay=1"
     ),
     MOBILE_WS(
         title = "Мобильный 4G / LTE (Window Clamp)",

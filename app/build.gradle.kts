@@ -11,8 +11,8 @@ android {
         applicationId = "com.gogodpi.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "2.4.2"
+        versionCode = 12
+        versionName = "2.4.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

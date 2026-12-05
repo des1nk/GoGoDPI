@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/des1nk/GoGoDPI/releases/latest/download/GoGoDPI.apk">
-    <img src="https://img.shields.io/badge/Download-GoGoDPI%20v2.4.2-34D399?style=for-the-badge&logo=android&logoColor=070B12" alt="Download GoGoDPI" />
+    <img src="https://img.shields.io/badge/Download-GoGoDPI%20v2.4.4-34D399?style=for-the-badge&logo=android&logoColor=070B12" alt="Download GoGoDPI" />
   </a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20%7C%20Android%20TV-38BDF8?style=for-the-badge" alt="Android 8.0+ & Android TV" />
   <img src="https://img.shields.io/badge/UI-Deep%20Obsidian%20Compose-6366F1?style=for-the-badge" alt="Jetpack Compose Deep Obsidian" />
@@ -43,6 +43,8 @@
   - Локальные точки **MTProto (`:1443`)**, **HTTP (`:8080`)** и **SOCKS5 (`:1080`)** с проверкой доступности и подключением в Telegram в 1 клик.
 - **Плитка в шторке Android (Quick Settings Tile)**:
   - Включение и выключение защиты в одно касание из панели быстрых настроек без открытия приложения, с живым отображением активной стратегии.
+- **Проверка и установка обновлений с GitHub**:
+  - Ручная проверка новых релизов в **Настройки → Telegram и Отчёт → Проверить наличие обновлений** без фоновых запросов, с загрузкой и установкой APK прямо в приложении.
 - **Интерфейс Deep Obsidian + Ambient Glow для ТВ и смартфонов**:
   - Полная адаптация под пульт Android TV (чёткий белый фокус-контур, автосворачиваемая боковая панель `72dp`, Master–Detail инспектор стратегий, 2-колоночные настройки без прокрутки).
   - Умная очистка UI-кэша при уходе в фон (`onTrimMemory`) для минимального потребления RAM на маломощных ТВ-приставках.
@@ -133,6 +135,7 @@ GoGoDPI автоматически подстраивается под форм-
 │       ├── daemon/               # Управление жизненным циклом нативного ядра
 │       ├── benchmark/            # 4-этапный Умный автоподбор и синтезатор стратегий
 │       ├── model/                # Пресеты стратегий Core v2, настройки, маршрутизация
+│       ├── update/               # Ручная проверка и установка обновлений с GitHub Releases
 │       └── ui/                   # Deep Obsidian компоненты, диалоги и 4 экрана
 ├── tgws-core/                    # Нативное сетевое ядро GoGoDPI Core v2 (Go)
 │   ├── desync_v2.go              # TLS/HTTP/UDP десинхронизация, Window Clamp, IP-Failover

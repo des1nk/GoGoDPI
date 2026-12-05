@@ -12,6 +12,8 @@ import com.gogodpi.app.model.NetworkRoutePlanner
 import com.gogodpi.app.model.UserCustomStrategy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -255,5 +257,61 @@ class GoGoDpiUnitTest {
 
         // Safe no-op / no-crash on devices without QS status bar
         com.gogodpi.app.service.GoGoQuickSettingsTileService.requestTileUpdate(context)
+    }
+
+    @Test
+    fun appUpdateManagerSemVerJsonAndManifestWork() {
+        // SemVer comparison handles numeric multi-digit segments and v-prefixes cleanly
+        assertTrue(com.gogodpi.app.update.AppUpdateManager.compareVersions("2.5.0", "2.4.4") > 0)
+        assertTrue(com.gogodpi.app.update.AppUpdateManager.compareVersions("2.4.10", "2.4.4") > 0)
+        assertEquals(0, com.gogodpi.app.update.AppUpdateManager.compareVersions("v2.4.4", "2.4.4"))
+        assertTrue(com.gogodpi.app.update.AppUpdateManager.compareVersions("2.4.3", "2.4.4") < 0)
+
+        // Release JSON parsing prefers GoGoDPI.apk over other APK assets
+        val releaseJson = """
+            {
+              "tag_name": "v2.5.0",
+              "name": "GoGoDPI v2.5.0",
+              "body": "- Новая функция",
+              "html_url": "https://github.com/des1nk/GoGoDPI/releases/tag/v2.5.0",
+              "assets": [
+                {
+                  "name": "other-debug.apk",
+                  "size": 123456,
+                  "browser_download_url": "https://github.com/des1nk/GoGoDPI/releases/download/v2.5.0/other-debug.apk"
+                },
+                {
+                  "name": "GoGoDPI.apk",
+                  "size": 15395666,
+                  "browser_download_url": "https://github.com/des1nk/GoGoDPI/releases/download/v2.5.0/GoGoDPI.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.gogodpi.app.update.AppUpdateManager.parseReleaseJson(releaseJson)
+        assertNotNull(parsed)
+        assertEquals("2.5.0", parsed!!.normalizedVersion)
+        assertEquals("GoGoDPI.apk", parsed.apkName)
+        assertEquals(15395666L, parsed.apkSizeBytes)
+        assertEquals("- Новая функция", parsed.releaseNotes)
+
+        // Release JSON without any .apk asset returns null cleanly
+        val noApkJson = """{"tag_name":"v2.5.0","assets":[{"name":"notes.txt","browser_download_url":"https://example.com/notes.txt"}]}"""
+        assertNull(com.gogodpi.app.update.AppUpdateManager.parseReleaseJson(noApkJson))
+
+        // Verify FileProvider and REQUEST_INSTALL_PACKAGES are declared in AndroidManifest
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val authority = "${context.packageName}.fileprovider"
+        val provider = context.packageManager.resolveContentProvider(authority, 0)
+        assertNotNull("FileProvider ($authority) must be declared in AndroidManifest", provider)
+
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            android.content.pm.PackageManager.GET_PERMISSIONS
+        )
+        assertTrue(
+            "REQUEST_INSTALL_PACKAGES must be declared in AndroidManifest",
+            pkgInfo.requestedPermissions?.contains(android.Manifest.permission.REQUEST_INSTALL_PACKAGES) == true
+        )
     }
 }
