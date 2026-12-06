@@ -340,17 +340,6 @@ class GoGoVpnService : VpnService() {
                     .addAddress(TUN_IPV4_ADDRESS, 32)
                     .allowBypass()
 
-                // Trap IPv6 inside TUN so dual-stack LTE/5G/Wi-Fi smartphones do NOT leak IPv6
-                // outside the VPN (where carrier DPI blackholes YouTube IPv6 for 10-15s).
-                // Our Core v2 SOCKS5 rejects IPv6 in <1ms, triggering instant IPv4 bypass fallback.
-                try {
-                    builder.addAddress("fd00:198:18::2", 128)
-                    builder.addRoute("::", 0)
-                    addLog("[VPN] IPv6-перехват (::/0): мгновенный переход на IPv4-обход без задержек")
-                } catch (e: Exception) {
-                    Log.w(TAG, "IPv6 trap route skipped: ${e.message}")
-                }
-
                 builder.addDnsServer(dnsMode.primaryIp)
                 builder.addDnsServer(dnsMode.secondaryIp)
                 addLog("[VPN] DNS: ${dnsMode.title} (${dnsMode.primaryIp})")

@@ -766,30 +766,20 @@ func ParseDesyncPlan(rawStrat string) DesyncPlan {
 }
 
 // EffectiveDialOptions returns the pre-connect TCP options for a given strategy, global YouTube WS setting,
-// and target host/port (applying GooglevideoWS wssize strictly to googlevideo media streams so API/thumbnail
-// hosts and general browsing never suffer unnecessary TCP window throttling, and pairing wssize with a 1MB
-// SO_RCVBUF so the kernel negotiates a full TCP Window Scale factor for 4K/1080p burst throughput).
+// and target host/port (applying GooglevideoWS wssize automatically when active).
 func (p DesyncPlan) EffectiveDialOptions(host string, port int, globalYtWS int) DialTcpOptions {
 	opts := DialTcpOptions{
-		MSS: p.MSS,
+		MSS:         p.MSS,
+		WindowClamp: p.WindowClamp,
 	}
-	profile := classifyServiceProfile(host, host, port)
 	ytws := p.YoutubeWSMode
 	if ytws == 0 {
 		ytws = globalYtWS
 	}
-	if port == 443 && profile == ProfileGooglevideo {
-		if p.WindowClamp > 0 {
-			opts.WindowClamp = p.WindowClamp
-		} else if ytws > 0 {
-			opts.WindowClamp = 4096
+	if ytws > 0 && port == 443 && classifyServiceProfile(host, "", port) == ProfileGooglevideo {
+		if opts.WindowClamp == 0 {
+			opts.WindowClamp = 2048
 		}
-	}
-	if opts.WindowClamp > 0 {
-		if opts.WindowClamp < 4096 {
-			opts.WindowClamp = 4096
-		}
-		opts.RcvBuf = 1048576
 	}
 	return opts
 }
