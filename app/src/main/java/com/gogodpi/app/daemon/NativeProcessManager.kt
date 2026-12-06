@@ -44,6 +44,8 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
     private val processLock = Any()
     @Volatile
     private var process: Process? = null
+    @Volatile
+    private var runningTgOnly: Boolean = false
     private var logJob: Job? = null
     private val isRunning = AtomicBoolean(false)
 
@@ -74,28 +76,41 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
         dnsIp: String = "8.8.8.8",
         mtu: Int = 1400,
         youtubeWs: Int = 1,
+        tgOnly: Boolean = false,
         onLog: (String) -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
-        if (process != null || !isPortAvailable(socksPort)) {
-            stop(port, socksPort, httpPort)
+        val portBusy = if (tgOnly) !isPortAvailable(port) else !isPortAvailable(socksPort)
+        if (process != null || portBusy) {
+            stop(port, socksPort, httpPort, tgOnly = tgOnly || runningTgOnly)
             delay(30)
         }
 
-        val cmd = mutableListOf(
-            executablePath,
-            "-port", port.toString(),
-            "-socks-port", socksPort.toString(),
-            "-http-port", httpPort.toString(),
-            "-strategy", strategy,
-            "-host", host,
-            "-secret", secret,
-            "-dns", dnsIp,
-            "-mtu", mtu.coerceIn(1200, 1500).toString(),
-            "-ytws", youtubeWs.coerceIn(0, 2).toString()
-        )
-
-        if (dpiArgs.isNotEmpty()) {
-            cmd.addAll(listOf("-dpi-args", dpiArgs))
+        val cmd = if (tgOnly) {
+            mutableListOf(
+                executablePath,
+                "-tg-only",
+                "-port", port.toString(),
+                "-host", host,
+                "-secret", secret,
+                "-dns", dnsIp
+            )
+        } else {
+            mutableListOf(
+                executablePath,
+                "-port", port.toString(),
+                "-socks-port", socksPort.toString(),
+                "-http-port", httpPort.toString(),
+                "-strategy", strategy,
+                "-host", host,
+                "-secret", secret,
+                "-dns", dnsIp,
+                "-mtu", mtu.coerceIn(1200, 1500).toString(),
+                "-ytws", youtubeWs.coerceIn(0, 2).toString()
+            ).apply {
+                if (dpiArgs.isNotEmpty()) {
+                    addAll(listOf("-dpi-args", dpiArgs))
+                }
+            }
         }
 
         try {
@@ -104,6 +119,7 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
                 .start()
             synchronized(processLock) {
                 process = proc
+                runningTgOnly = tgOnly
                 isRunning.set(true)
             }
 
@@ -118,32 +134,47 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
                 } catch (ignored: Exception) {}
             }
 
+            val probePort = if (tgOnly) port else socksPort
             var ready = false
             for (attempt in 1..60) {
                 if (!proc.isAlive) {
                     val exit = proc.exitValue()
                     onLog("Daemon process terminated prematurely with exit code $exit")
-                    isRunning.set(false)
+                    synchronized(processLock) {
+                        runningTgOnly = false
+                        isRunning.set(false)
+                    }
                     return@withContext false
                 }
-                if (isSocketListening(host, socksPort)) {
+                if (isSocketListening(host, probePort)) {
                     ready = true
                     break
                 }
                 delay(25)
             }
 
-            if (ready) {
-                onLog("Daemon active: SOCKS5=$host:$socksPort, HTTP=$host:$httpPort, TG=$host:$port (Strategy=$strategy)")
+            if (tgOnly) {
+                if (ready) {
+                    onLog("Daemon active (Telegram-Only): MTProto=$host:$port")
+                } else {
+                    onLog("Daemon warning: MTProto port $port not responding within timeout")
+                }
             } else {
-                onLog("Daemon warning: SOCKS5 port $socksPort not responding within timeout")
+                if (ready) {
+                    onLog("Daemon active: SOCKS5=$host:$socksPort, HTTP=$host:$httpPort, TG=$host:$port (Strategy=$strategy)")
+                } else {
+                    onLog("Daemon warning: SOCKS5 port $socksPort not responding within timeout")
+                }
             }
 
             return@withContext ready
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start native daemon: ${e.message}", e)
             onLog("Failed to start native daemon: ${e.message}")
-            isRunning.set(false)
+            synchronized(processLock) {
+                runningTgOnly = false
+                isRunning.set(false)
+            }
             return@withContext false
         }
     }
@@ -168,11 +199,14 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
         return@withContext false
     }
 
-    fun stopSync(port: Int = 1443, socksPort: Int = 1080, httpPort: Int = 8080): Boolean {
+    fun stopSync(port: Int = 1443, socksPort: Int = 1080, httpPort: Int = 8080, tgOnly: Boolean = runningTgOnly): Boolean {
         val proc: Process?
+        val wasTgOnly: Boolean
         synchronized(processLock) {
             proc = process
             process = null
+            wasTgOnly = tgOnly || runningTgOnly
+            runningTgOnly = false
             logJob?.cancel()
             logJob = null
             isRunning.set(false)
@@ -188,15 +222,22 @@ class NativeProcessManager private constructor(private val nativeLibraryDir: Str
             Log.e(TAG, "Error while stopping daemon: ${e.message}", e)
         }
 
+        if (wasTgOnly) {
+            if (!isPortAvailable(port)) {
+                killOrphanedDaemons()
+            }
+            return isPortAvailable(port)
+        }
+
         if (!isPortAvailable(socksPort) || !isPortAvailable(httpPort) || !isPortAvailable(port)) {
             killOrphanedDaemons()
         }
         return isPortAvailable(socksPort) && isPortAvailable(httpPort) && isPortAvailable(1081) && isPortAvailable(port)
     }
 
-    suspend fun stop(port: Int = 1443, socksPort: Int = 1080, httpPort: Int = 8080): Boolean =
+    suspend fun stop(port: Int = 1443, socksPort: Int = 1080, httpPort: Int = 8080, tgOnly: Boolean = runningTgOnly): Boolean =
         withContext(Dispatchers.IO) {
-            stopSync(port, socksPort, httpPort)
+            stopSync(port, socksPort, httpPort, tgOnly)
         }
 
     fun isPortAvailable(port: Int): Boolean {

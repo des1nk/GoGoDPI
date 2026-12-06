@@ -16,6 +16,7 @@
 }
 -keep enum com.gogodpi.app.model.DpiStrategy { *; }
 -keep enum com.gogodpi.app.model.DnsMode { *; }
+-keep enum com.gogodpi.app.model.OperationMode { *; }
 
 # Keep coroutines internals cleanly
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}

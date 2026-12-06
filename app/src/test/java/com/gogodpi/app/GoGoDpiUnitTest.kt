@@ -314,4 +314,37 @@ class GoGoDpiUnitTest {
             pkgInfo.requestedPermissions?.contains(android.Manifest.permission.REQUEST_INSTALL_PACKAGES) == true
         )
     }
+
+    @Test
+    fun operationModePersistenceAndServiceIntentWork() {
+        assertEquals(com.gogodpi.app.model.OperationMode.FULL_VPN, settings.operationMode)
+        assertFalse(settings.isTelegramOnlyMode)
+
+        assertEquals(
+            com.gogodpi.app.model.OperationMode.FULL_VPN,
+            com.gogodpi.app.model.OperationMode.fromName("UNKNOWN_VALUE")
+        )
+        assertEquals(
+            com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY,
+            com.gogodpi.app.model.OperationMode.fromName("telegram_only")
+        )
+
+        settings.operationMode = com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY
+        assertTrue(settings.isTelegramOnlyMode)
+        assertEquals(com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY, settings.operationMode)
+
+        val startIntent = com.gogodpi.app.service.GoGoVpnService.buildStartIntent(context, settings)
+        assertEquals(
+            com.gogodpi.app.service.GoGoVpnService.ACTION_START,
+            startIntent.action
+        )
+        assertEquals(
+            com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY.name,
+            startIntent.getStringExtra(com.gogodpi.app.service.GoGoVpnService.EXTRA_MODE)
+        )
+        assertEquals(
+            settings.proxyPort,
+            startIntent.getIntExtra(com.gogodpi.app.service.GoGoVpnService.EXTRA_PORT, -1)
+        )
+    }
 }

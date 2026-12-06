@@ -64,26 +64,34 @@ private data class HumanEvent(
     val accent: Color
 )
 
+private val REGEX_LOG_TIME = Regex("^\\[(\\d{2}:\\d{2}:\\d{2})]\\s*")
+private val REGEX_SNI = Regex("sni=(\\S+)")
+private val REGEX_DEAD = Regex("dead=(\\S+)")
+private val REGEX_HEALTHY = Regex("healthy=(\\S+)")
+private val REGEX_HOST = Regex("host=(\\S+)")
+private val REGEX_PROFILE = Regex("profile=(\\S+)")
+private val REGEX_BRACKET_PREFIX = Regex("^\\[[^]]+]\\s*")
+
 private fun parseHumanEvent(raw: String): HumanEvent {
-    val timeMatch = Regex("^\\[(\\d{2}:\\d{2}:\\d{2})]\\s*").find(raw)
+    val timeMatch = REGEX_LOG_TIME.find(raw)
     val time = timeMatch?.groupValues?.getOrNull(1).orEmpty()
     val body = if (timeMatch != null) raw.removeRange(timeMatch.range).trim() else raw.trim()
 
     return when {
         body.contains("Dead-IP bypass", true) -> {
-            val sni = Regex("sni=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: "CDN"
-            val dead = Regex("dead=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: ""
-            val healthy = Regex("healthy=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: ""
+            val sni = REGEX_SNI.find(body)?.groupValues?.getOrNull(1) ?: "CDN"
+            val dead = REGEX_DEAD.find(body)?.groupValues?.getOrNull(1) ?: ""
+            val healthy = REGEX_HEALTHY.find(body)?.groupValues?.getOrNull(1) ?: ""
             HumanEvent(time, "Мгновенный обход мёртвого IP ($sni)", "$dead → $healthy", Glass.Green)
         }
         body.contains("IP-failover recovered", true) -> {
-            val sni = Regex("sni=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: "домен"
-            val dead = Regex("dead=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: ""
-            val healthy = Regex("healthy=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: ""
+            val sni = REGEX_SNI.find(body)?.groupValues?.getOrNull(1) ?: "домен"
+            val dead = REGEX_DEAD.find(body)?.groupValues?.getOrNull(1) ?: ""
+            val healthy = REGEX_HEALTHY.find(body)?.groupValues?.getOrNull(1) ?: ""
             HumanEvent(time, "Автопереключение IP для $sni", "$dead → $healthy", Glass.Green)
         }
         body.contains("Anti-stall recovered", true) -> {
-            val host = Regex("host=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: "хост"
+            val host = REGEX_HOST.find(body)?.groupValues?.getOrNull(1) ?: "хост"
             HumanEvent(time, "Восстановлено соединение ($host)", "Подобрана запасная стратегия без разрыва", Glass.Cyan)
         }
         body.contains("Очистка памяти фона", true) -> {
@@ -93,20 +101,28 @@ private fun parseHumanEvent(raw: String): HumanEvent {
             val clean = body.removePrefix("[BENCHMARK]").trim()
             HumanEvent(time, "Проверка стратегий", clean, Glass.Yellow)
         }
+        body.contains("[TG-PROXY]", true) -> {
+            val clean = body.removePrefix("[TG-PROXY]").trim()
+            HumanEvent(time, "Telegram-прокси (без VPN)", clean, Glass.Telegram)
+        }
+        body.contains("[TG-WS]", true) -> {
+            val clean = body.removePrefix("[TG-WS]").trim()
+            HumanEvent(time, "MTProto WebSocket", clean, Glass.Telegram)
+        }
         body.contains("Watchdog", true) -> {
-            HumanEvent(time, "Watchdog контроль", body.replace(Regex("^\\[[^]]+]\\s*"), ""), Glass.Purple)
+            HumanEvent(time, "Watchdog контроль", body.replace(REGEX_BRACKET_PREFIX, ""), Glass.Purple)
         }
         body.isErrLine() -> {
-            HumanEvent(time, "Сетевое предупреждение", body.replace(Regex("^\\[[^]]+]\\s*"), ""), Glass.Red)
+            HumanEvent(time, "Сетевое предупреждение", body.replace(REGEX_BRACKET_PREFIX, ""), Glass.Red)
         }
         body.contains("[CoreV2] TLS", true) -> {
-            val sni = Regex("sni=(\\S+)").find(body)?.groupValues?.getOrNull(1)?.ifBlank { null }
-                ?: Regex("host=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: "TLS"
-            val prof = Regex("profile=(\\S+)").find(body)?.groupValues?.getOrNull(1) ?: "general"
+            val sni = REGEX_SNI.find(body)?.groupValues?.getOrNull(1)?.ifBlank { null }
+                ?: REGEX_HOST.find(body)?.groupValues?.getOrNull(1) ?: "TLS"
+            val prof = REGEX_PROFILE.find(body)?.groupValues?.getOrNull(1) ?: "general"
             HumanEvent(time, "TLS обход · $sni", "Профиль: $prof", Glass.Cyan)
         }
         else -> {
-            val clean = body.replace(Regex("^\\[[^]]+]\\s*"), "").trim()
+            val clean = body.replace(REGEX_BRACKET_PREFIX, "").trim()
             HumanEvent(time, clean.take(54), clean, if (body.isOkLine()) Glass.Green else Glass.Secondary)
         }
     }
@@ -117,8 +133,10 @@ fun DiagnosticsTab(
     logs: List<String>,
     telemetry: CoreV2StatsSnapshot,
     isRunning: Boolean,
+    isTelegramOnly: Boolean = false,
     uiProfile: AppLayoutProfile,
     contentPadding: PaddingValues,
+    embedded: Boolean = false,
     entryFocusRequester: FocusRequester? = null,
     railFocusRequester: FocusRequester? = null,
     onCopyReport: () -> Unit,
@@ -146,50 +164,125 @@ fun DiagnosticsTab(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(contentPadding),
+        modifier = if (embedded) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+        },
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 1180.dp),
+            modifier = if (embedded) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 1180.dp)
+            },
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // ── 1. Live Core v2 Telemetry Tiles ─────────────────────────────
-            if (uiProfile.isExpanded) {
+            // ── 1. Live Telemetry Tiles (VPN Core v2 OR Telegram-Only) ──────
+            if (isTelegramOnly) {
+                if (uiProfile.isExpanded) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        TelemetryStatTile(
+                            label = "Сессии",
+                            value = if (isRunning) "${telemetry.tgActiveConns}" else "—",
+                            sub = if (isRunning) "Без VPN" else "Прокси выкл",
+                            accent = Glass.Telegram,
+                            tint = Glass.Telegram.copy(alpha = 0.09f),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatTile(
+                            label = "Всего",
+                            value = if (isRunning) "${telemetry.tgTotalConns}" else "—",
+                            sub = "MTProto WS",
+                            accent = Glass.Label,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatTile(
+                            label = "WS-пул",
+                            value = if (isRunning) "${telemetry.tgPoolReady}" else "—",
+                            sub = "Готово",
+                            accent = Glass.Green,
+                            tint = Glass.Green.copy(alpha = 0.09f),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatTile(
+                            label = "WS / CF",
+                            value = if (isRunning) "${telemetry.tgWsDirect} / ${telemetry.tgCfFallback}" else "—",
+                            sub = "TCP: ${telemetry.tgTcpFallback}",
+                            accent = Glass.Cyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TelemetryStatTile(
+                            label = "Сессии",
+                            value = if (isRunning) "${telemetry.tgActiveConns}" else "—",
+                            sub = "Всего: ${telemetry.tgTotalConns}",
+                            accent = Glass.Telegram,
+                            tint = Glass.Telegram.copy(alpha = 0.09f),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatTile(
+                            label = "WS-пул",
+                            value = if (isRunning) "${telemetry.tgPoolReady}" else "—",
+                            sub = "Готово",
+                            accent = Glass.Green,
+                            tint = Glass.Green.copy(alpha = 0.09f),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatTile(
+                            label = "WS / CF",
+                            value = if (isRunning) "${telemetry.tgWsDirect}/${telemetry.tgCfFallback}" else "—",
+                            sub = "TCP: ${telemetry.tgTcpFallback}",
+                            accent = Glass.Cyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            } else if (uiProfile.isExpanded) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     TelemetryStatTile(
-                        label = "TLS-обходов",
+                        label = "TLS-обход",
                         value = if (isRunning) "${telemetry.tlsDesynced}" else "—",
-                        sub = if (isRunning) "Всего сокетов: ${telemetry.totalConnections}" else "Туннель выкл",
+                        sub = if (isRunning) "Сокетов: ${telemetry.totalConnections}" else "Туннель выкл",
                         accent = Glass.Label,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
-                        label = "Спасено IP-Failover",
+                        label = "IP-Failover",
                         value = if (isRunning) "${telemetry.ipFailoverRecovered}" else "—",
-                        sub = "Превью и YouTube",
+                        sub = "Превью и YT",
                         accent = Glass.Green,
                         tint = Glass.Green.copy(alpha = 0.09f),
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
-                        label = "Обход мёртвых IP",
+                        label = "Обход IP",
                         value = if (isRunning) "${telemetry.deadIpBypassed}" else "—",
-                        sub = "Заблокировано IP: ${telemetry.deadIpsCount}",
+                        sub = "Мёртвых: ${telemetry.deadIpsCount}",
                         accent = Glass.Cyan,
                         tint = Glass.Cyan.copy(alpha = 0.09f),
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
-                        label = "QUIC / Окно YT-WS",
+                        label = "QUIC / WS",
                         value = if (isRunning) "${telemetry.quicDropped} / ${telemetry.windowUnclamps}" else "—",
-                        sub = "Core v2 активен",
+                        sub = "Core v2",
                         accent = Glass.Orange,
                         modifier = Modifier.weight(1f)
                     )
@@ -235,13 +328,15 @@ fun DiagnosticsTab(
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     // Feed Toolbar
+                    val compactBar = !uiProfile.isExpanded
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                            horizontalArrangement = Arrangement.spacedBy(if (compactBar) 6.dp else 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val modeMod = Modifier
@@ -250,6 +345,8 @@ fun DiagnosticsTab(
                             GlassChip(
                                 label = "События",
                                 selected = !rawMode && !errorsOnly,
+                                horizontalPadding = if (compactBar) 10.dp else 14.dp,
+                                fontSize = if (compactBar) 12.sp else 13.sp,
                                 onClick = {
                                     rawMode = false
                                     errorsOnly = false
@@ -257,8 +354,10 @@ fun DiagnosticsTab(
                                 modifier = modeMod
                             )
                             GlassChip(
-                                label = "Сырой лог",
+                                label = if (compactBar) "Лог" else "Сырой лог",
                                 selected = rawMode && !errorsOnly,
+                                horizontalPadding = if (compactBar) 10.dp else 14.dp,
+                                fontSize = if (compactBar) 12.sp else 13.sp,
                                 onClick = {
                                     rawMode = true
                                     errorsOnly = false
@@ -267,12 +366,16 @@ fun DiagnosticsTab(
                             GlassChip(
                                 label = "Ошибки",
                                 selected = errorsOnly,
+                                horizontalPadding = if (compactBar) 10.dp else 14.dp,
+                                fontSize = if (compactBar) 12.sp else 13.sp,
                                 onClick = { errorsOnly = !errorsOnly }
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassIconButton(Icons.Default.DeleteSweep, "Очистить", onClearLogs, size = 38.dp, tint = Glass.Secondary)
-                            GlassIconButton(Icons.Default.ContentCopy, "Скопировать отчёт", onCopyReport, size = 38.dp, tint = Glass.Cyan)
+                        Spacer(Modifier.width(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(if (compactBar) 6.dp else 8.dp)) {
+                            val btnSize = if (compactBar) 34.dp else 38.dp
+                            GlassIconButton(Icons.Default.DeleteSweep, "Очистить", onClearLogs, size = btnSize, tint = Glass.Secondary)
+                            GlassIconButton(Icons.Default.ContentCopy, "Скопировать отчёт", onCopyReport, size = btnSize, tint = Glass.Cyan)
                         }
                     }
 
@@ -299,6 +402,7 @@ fun DiagnosticsTab(
                                     text = if (errorsOnly) "Ошибок не обнаружено" else "Событий пока нет. Включите защиту на вкладке «Защита».",
                                     color = Glass.Secondary,
                                     fontSize = 13.sp,
+                                    lineHeight = 19.sp,
                                     textAlign = TextAlign.Center
                                 )
                             }
@@ -315,6 +419,7 @@ fun DiagnosticsTab(
                                         line.isErrLine() -> Glass.Red
                                         line.isOkLine() -> Glass.Green
                                         line.contains("Watchdog", true) -> Glass.Purple
+                                        line.contains("[TG-PROXY]", true) || line.contains("[TG-WS]", true) -> Glass.Telegram
                                         line.contains("BENCHMARK", true) -> Glass.Yellow
                                         else -> Glass.Secondary
                                     }
@@ -401,12 +506,12 @@ private fun TelemetryStatTile(
         modifier = modifier,
         shape = Glass.RowShape,
         tint = tint,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Text(label, color = Glass.Secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.height(4.dp))
-        Text(value, color = accent, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-        Spacer(Modifier.height(2.dp))
-        Text(sub, color = Glass.Tertiary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, color = Glass.Secondary, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = Glass.CompactTextStyle)
+        Spacer(Modifier.height(5.dp))
+        Text(value, color = accent, fontSize = 21.sp, lineHeight = 24.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, style = Glass.CompactTextStyle)
+        Spacer(Modifier.height(3.dp))
+        Text(sub, color = Glass.Tertiary, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = Glass.CompactTextStyle)
     }
 }

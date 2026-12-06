@@ -99,6 +99,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -116,17 +117,18 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.hazeChild
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -256,8 +258,17 @@ object Glass {
     val RowShape = RoundedCornerShape(18.dp)
     val DialogShape = RoundedCornerShape(26.dp)
 
-    fun stateColor(isRunning: Boolean, isConnecting: Boolean): Color = when {
+    val CompactTextStyle = TextStyle(
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.Both
+        )
+    )
+
+    fun stateColor(isRunning: Boolean, isConnecting: Boolean, isTelegramOnly: Boolean = false): Color = when {
         isConnecting -> Orange
+        isRunning && isTelegramOnly -> Telegram
         isRunning -> Green
         else -> Indigo
     }
@@ -308,52 +319,27 @@ fun Modifier.liquidGlass(
             0.35f to Color.White.copy(alpha = 0.015f * intensity),
             1f to Color.Transparent
         )
+        val borderBrush = Brush.linearGradient(
+            0f to Color.White.copy(alpha = (0.16f * intensity).coerceAtMost(0.28f)),
+            0.5f to Color.White.copy(alpha = (0.08f * intensity).coerceAtMost(0.14f)),
+            1f to Color.White.copy(alpha = (0.05f * intensity).coerceAtMost(0.10f))
+        )
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val borderStroke = Stroke(width = borderWidth.toPx())
+        val hasTint = tint.isSpecified && tint != Color.Transparent
         onDrawBehind {
             drawRect(baseSurface)
             drawRect(topSheen)
+            if (hasTint) drawRect(tint)
+            drawOutline(outline = outline, brush = borderBrush, style = borderStroke)
         }
     }
-    .then(
-        if (tint.isSpecified && tint != Color.Transparent) {
-            Modifier.drawBehind { drawRect(tint) }
-        } else Modifier
-    )
-    .border(
-        BorderStroke(
-            borderWidth,
-            Brush.linearGradient(
-                0f to Color.White.copy(alpha = (0.16f * intensity).coerceAtMost(0.28f)),
-                0.5f to Color.White.copy(alpha = (0.08f * intensity).coerceAtMost(0.14f)),
-                1f to Color.White.copy(alpha = (0.05f * intensity).coerceAtMost(0.10f))
-            )
-        ),
-        shape
-    )
 
 private val isEmulatorRuntime: Boolean by lazy {
     Build.HARDWARE.contains("ranchu", ignoreCase = true) ||
         Build.HARDWARE.contains("goldfish", ignoreCase = true) ||
         Build.FINGERPRINT.startsWith("generic") ||
         Build.MODEL.contains("Emulator", ignoreCase = true)
-}
-
-/** Frosted glass chrome with real RenderEffect backdrop blur (API 31+ phones/tablets) and zero-cost optical frost on TV/emulators. */
-fun Modifier.frostedGlass(
-    hazeState: HazeState,
-    shape: Shape,
-    tint: Color = Color(0xFF0A0F1D).copy(alpha = 0.60f),
-    blurRadius: Dp = 18.dp,
-    disableBlur: Boolean = false
-): Modifier = if (disableBlur || isEmulatorRuntime || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-    this.liquidGlass(shape, tint = tint, intensity = 1.04f)
-} else {
-    this
-        .hazeChild(
-            state = hazeState,
-            shape = shape,
-            style = HazeStyle(tint = tint, blurRadius = blurRadius, noiseFactor = 0f)
-        )
-        .liquidGlass(shape, intensity = 1.02f)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -484,9 +470,12 @@ fun GlassButton(
                 color = contentColor,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
+                lineHeight = 16.sp,
+                textAlign = TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                style = Glass.CompactTextStyle
             )
         }
     }
@@ -531,7 +520,10 @@ fun GlassChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fillWidth: Boolean = false,
+    horizontalPadding: Dp? = null,
+    fontSize: TextUnit = 13.sp
 ) {
     val bg by animateColorAsState(
         targetValue = if (selected) Color.White.copy(alpha = 0.94f) else Color.White.copy(alpha = 0.04f),
@@ -549,10 +541,24 @@ fun GlassChip(
         shape = CircleShape,
         tint = bg,
         focusColor = Glass.Cyan,
-        contentPadding = PaddingValues(horizontal = 14.dp)
+        contentPadding = PaddingValues(horizontal = horizontalPadding ?: if (fillWidth) 8.dp else 14.dp)
     ) {
-        Box(Modifier.fillMaxHeight(), contentAlignment = Alignment.Center) {
-            Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+        Box(
+            modifier = if (fillWidth) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterHorizontally).fillMaxHeight(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                color = fg,
+                fontSize = fontSize,
+                lineHeight = (fontSize.value + 3f).sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                style = Glass.CompactTextStyle
+            )
         }
     }
 }
@@ -563,24 +569,75 @@ private fun LiquidLensHorizontal(
     selectedIndex: Int,
     slotWidth: Dp,
     modifier: Modifier = Modifier,
-    tint: Color = Color.White.copy(alpha = 0.14f)
+    slotGap: Dp = 0.dp,
+    cornerRadius: Dp? = null,
+    tint: Color = Color.White.copy(alpha = 0.14f),
+    solidFill: Color = Color.Unspecified
 ) {
     var previousIndex by remember { mutableIntStateOf(selectedIndex) }
     val movingRight = remember(selectedIndex) { selectedIndex > previousIndex }
     LaunchedEffect(selectedIndex) { previousIndex = selectedIndex }
 
-    val fast = spring<Dp>(dampingRatio = 0.72f, stiffness = 920f)
-    val slow = spring<Dp>(dampingRatio = 0.72f, stiffness = 270f)
-    val target = slotWidth * selectedIndex.coerceIn(0, (slotCount - 1).coerceAtLeast(0))
-    val left by animateDpAsState(target, if (movingRight) slow else fast, label = "lensLeft")
-    val right by animateDpAsState(target + slotWidth, if (movingRight) fast else slow, label = "lensRight")
+    val fast = remember { spring<Dp>(dampingRatio = 0.72f, stiffness = 920f) }
+    val slow = remember { spring<Dp>(dampingRatio = 0.72f, stiffness = 270f) }
+    val safeIndex = selectedIndex.coerceIn(0, (slotCount - 1).coerceAtLeast(0))
+    val targetStart = (slotWidth + slotGap) * safeIndex
+    val leftState = animateDpAsState(targetStart, if (movingRight) slow else fast, label = "lensLeft")
+    val rightState = animateDpAsState(targetStart + slotWidth, if (movingRight) fast else slow, label = "lensRight")
 
     Box(
         modifier = modifier
-            .offset(x = left)
-            .width((right - left).coerceAtLeast(0.dp))
-            .fillMaxHeight()
-            .liquidGlass(CircleShape, tint = tint, intensity = 1.25f)
+            .fillMaxSize()
+            .drawWithCache {
+                val baseSurface = Glass.Surface.copy(alpha = 0.96f)
+                val topSheen = Brush.verticalGradient(
+                    0f to Color.White.copy(alpha = 0.055f * 1.25f),
+                    0.35f to Color.White.copy(alpha = 0.015f * 1.25f),
+                    1f to Color.Transparent
+                )
+                val borderBrush = Brush.linearGradient(
+                    0f to Color.White.copy(alpha = 0.20f),
+                    0.5f to Color.White.copy(alpha = 0.10f),
+                    1f to Color.White.copy(alpha = 0.0625f)
+                )
+                val borderStroke = Stroke(width = 1.dp.toPx())
+                val halfStroke = borderStroke.width / 2f
+                val hasTint = tint.isSpecified && tint != Color.Transparent
+                val isSolid = solidFill.isSpecified
+
+                onDrawBehind {
+                    val l = leftState.value.toPx()
+                    val r = rightState.value.toPx()
+                    val w = (r - l).coerceAtLeast(0f)
+                    val h = size.height
+                    if (w <= 0.5f || h <= 0.5f) return@onDrawBehind
+                    val cr = cornerRadius?.toPx() ?: (h / 2f)
+                    val radius = CornerRadius(cr, cr)
+                    if (isSolid) {
+                        drawRoundRect(
+                            color = solidFill,
+                            topLeft = Offset(l, 0f),
+                            size = Size(w, h),
+                            cornerRadius = radius
+                        )
+                    } else {
+                        drawRoundRect(baseSurface, Offset(l, 0f), Size(w, h), radius)
+                        drawRoundRect(topSheen, Offset(l, 0f), Size(w, h), radius)
+                        if (hasTint) {
+                            drawRoundRect(tint, Offset(l, 0f), Size(w, h), radius)
+                        }
+                        if (w > borderStroke.width) {
+                            drawRoundRect(
+                                brush = borderBrush,
+                                topLeft = Offset(l + halfStroke, halfStroke),
+                                size = Size(w - borderStroke.width, (h - borderStroke.width).coerceAtLeast(0f)),
+                                cornerRadius = radius,
+                                style = borderStroke
+                            )
+                        }
+                    }
+                }
+            }
     )
 }
 
@@ -590,24 +647,57 @@ private fun LiquidLensVertical(
     selectedIndex: Int,
     slotHeight: Dp,
     modifier: Modifier = Modifier,
-    tint: Color = Color.White.copy(alpha = 0.14f)
+    slotGap: Dp = 0.dp,
+    cornerRadius: Dp = 14.dp,
+    tint: Color = Color.White.copy(alpha = 0.14f),
+    solidFill: Color = Color.Unspecified
 ) {
     var previousIndex by remember { mutableIntStateOf(selectedIndex) }
     val movingDown = remember(selectedIndex) { selectedIndex > previousIndex }
     LaunchedEffect(selectedIndex) { previousIndex = selectedIndex }
 
-    val fast = spring<Dp>(dampingRatio = 0.72f, stiffness = 920f)
-    val slow = spring<Dp>(dampingRatio = 0.72f, stiffness = 270f)
-    val target = slotHeight * selectedIndex.coerceIn(0, (slotCount - 1).coerceAtLeast(0))
-    val top by animateDpAsState(target, if (movingDown) slow else fast, label = "vLensTop")
-    val bottom by animateDpAsState(target + slotHeight, if (movingDown) fast else slow, label = "vLensBottom")
+    val fast = remember { spring<Dp>(dampingRatio = 0.72f, stiffness = 920f) }
+    val slow = remember { spring<Dp>(dampingRatio = 0.72f, stiffness = 270f) }
+    val safeIndex = selectedIndex.coerceIn(0, (slotCount - 1).coerceAtLeast(0))
+    val targetTop = (slotHeight + slotGap) * safeIndex
+    val topState = animateDpAsState(targetTop, if (movingDown) slow else fast, label = "vLensTop")
+    val bottomState = animateDpAsState(targetTop + slotHeight, if (movingDown) fast else slow, label = "vLensBottom")
 
     Box(
         modifier = modifier
-            .offset(y = top)
-            .height((bottom - top).coerceAtLeast(0.dp))
-            .fillMaxWidth()
-            .liquidGlass(RoundedCornerShape(22.dp), tint = tint, intensity = 1.25f)
+            .fillMaxSize()
+            .drawWithCache {
+                val baseSurface = Glass.Surface.copy(alpha = 0.96f)
+                val borderBrush = Brush.linearGradient(
+                    0f to Color.White.copy(alpha = 0.20f),
+                    1f to Color.White.copy(alpha = 0.08f)
+                )
+                val borderStroke = Stroke(width = 1.dp.toPx())
+                val crPx = cornerRadius.toPx()
+                val radius = CornerRadius(crPx, crPx)
+                val isSolid = solidFill.isSpecified
+                val hasTint = tint.isSpecified && tint != Color.Transparent
+
+                onDrawBehind {
+                    val t = topState.value.toPx()
+                    val b = bottomState.value.toPx()
+                    val h = (b - t).coerceAtLeast(0f)
+                    val w = size.width
+                    if (w <= 0.5f || h <= 0.5f) return@onDrawBehind
+                    if (isSolid) {
+                        drawRoundRect(
+                            color = solidFill,
+                            topLeft = Offset(0f, t),
+                            size = Size(w, h),
+                            cornerRadius = radius
+                        )
+                    } else {
+                        drawRoundRect(baseSurface, Offset(0f, t), Size(w, h), radius)
+                        if (hasTint) drawRoundRect(tint, Offset(0f, t), Size(w, h), radius)
+                        drawRoundRect(borderBrush, Offset(0f, t), Size(w, h), radius, style = borderStroke)
+                    }
+                }
+            }
     )
 }
 
@@ -617,7 +707,8 @@ fun GlassSegmentedControl(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectedTint: Color = Color.White.copy(alpha = 0.16f)
 ) {
     val haptic = LocalHapticFeedback.current
     Box(
@@ -628,7 +719,7 @@ fun GlassSegmentedControl(
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val slot = maxWidth / options.size.coerceAtLeast(1)
-            LiquidLensHorizontal(options.size, selectedIndex, slot, tint = Color.White.copy(alpha = 0.16f))
+            LiquidLensHorizontal(options.size, selectedIndex, slot, tint = selectedTint)
             Row(Modifier.fillMaxSize()) {
                 options.forEachIndexed { index, label ->
                     val selected = index == selectedIndex
@@ -673,7 +764,17 @@ fun GlassSegmentedControl(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(label, color = color, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            text = label,
+                            color = color,
+                            fontSize = 13.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = Glass.CompactTextStyle
+                        )
                     }
                 }
             }
@@ -683,103 +784,121 @@ fun GlassSegmentedControl(
 
 data class GlassTab(val title: String, val icon: ImageVector)
 
-/** Floating Deep Obsidian Dock for Phones. */
+/** Floating Deep Obsidian Dock for Phones with elastic Liquid Glass pill indicator. */
 @Composable
 fun LiquidTabBar(
     tabs: List<GlassTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    @Suppress("UNUSED_PARAMETER") hazeState: HazeState,
     modifier: Modifier = Modifier,
     hasLogErrors: Boolean = false
 ) {
     val haptic = LocalHapticFeedback.current
+    val tabShape = remember { RoundedCornerShape(17.dp) }
+    val dockShape = remember { RoundedCornerShape(22.dp) }
+    val slotGap = 4.dp
+
     Box(
         modifier = modifier
             .height(64.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .clip(dockShape)
             .background(Color(0xF20B111E))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(22.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.10f), dockShape)
             .padding(5.dp)
     ) {
-        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            tabs.forEachIndexed { index, tab ->
-                val selected = index == selectedIndex
-                val interaction = remember(index) { MutableInteractionSource() }
-                val pressed by interaction.collectIsPressedAsState()
-                val focused by interaction.collectIsFocusedAsState()
-                val iconScale by animateFloatAsState(
-                    targetValue = when {
-                        pressed -> 0.88f
-                        selected -> 1.06f
-                        focused -> 1.05f
-                        else -> 1f
-                    },
-                    animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
-                    label = "tabIcon"
-                )
-                val bg by animateColorAsState(
-                    targetValue = when {
-                        selected -> Color.White
-                        pressed -> Color.White.copy(alpha = 0.12f)
-                        else -> Color.Transparent
-                    },
-                    animationSpec = tween(140),
-                    label = "tabBg"
-                )
-                val color by animateColorAsState(
-                    targetValue = when {
-                        selected -> Glass.Bg
-                        focused -> Glass.Label
-                        else -> Glass.Secondary
-                    },
-                    animationSpec = tween(160),
-                    label = "tabColor"
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(17.dp))
-                        .background(bg)
-                        .border(1.8.dp, if (focused && !selected) Color.White else Color.Transparent, RoundedCornerShape(17.dp))
-                        .clickable(interactionSource = interaction, indication = null) {
-                            if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelect(index)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val count = tabs.size.coerceAtLeast(1)
+            val slotWidth = ((maxWidth - slotGap * (count - 1)) / count).coerceAtLeast(0.dp)
+            LiquidLensHorizontal(
+                slotCount = count,
+                selectedIndex = selectedIndex,
+                slotWidth = slotWidth,
+                slotGap = slotGap,
+                cornerRadius = 17.dp,
+                solidFill = Color.White
+            )
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(slotGap)) {
+                tabs.forEachIndexed { index, tab ->
+                    val selected = index == selectedIndex
+                    val interaction = remember(index) { MutableInteractionSource() }
+                    val pressed by interaction.collectIsPressedAsState()
+                    val focused by interaction.collectIsFocusedAsState()
+                    val iconScale by animateFloatAsState(
+                        targetValue = when {
+                            pressed -> 0.88f
+                            selected -> 1.06f
+                            focused -> 1.05f
+                            else -> 1f
                         },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Box {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.title,
-                            tint = color,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .graphicsLayer {
-                                    scaleX = iconScale
-                                    scaleY = iconScale
-                                }
-                        )
-                        if (index == tabs.lastIndex && hasLogErrors && !selected) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(7.dp)
-                                    .background(Glass.Red, CircleShape)
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = tab.title,
-                        color = color,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false
+                        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
+                        label = "tabIcon"
                     )
+                    val bg by animateColorAsState(
+                        targetValue = if (pressed && !selected) Color.White.copy(alpha = 0.12f) else Color.Transparent,
+                        animationSpec = tween(140),
+                        label = "tabBg"
+                    )
+                    val color by animateColorAsState(
+                        targetValue = when {
+                            selected -> Glass.Bg
+                            focused -> Glass.Label
+                            else -> Glass.Secondary
+                        },
+                        animationSpec = tween(160),
+                        label = "tabColor"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(tabShape)
+                            .background(bg)
+                            .border(
+                                1.8.dp,
+                                if (focused && !selected) Color.White else Color.Transparent,
+                                tabShape
+                            )
+                            .clickable(interactionSource = interaction, indication = null) {
+                                if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(index)
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.title,
+                                tint = color,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
+                            )
+                            if (index == tabs.lastIndex && hasLogErrors && !selected) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(7.dp)
+                                        .background(Glass.Red, CircleShape)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = tab.title,
+                            color = color,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = Glass.CompactTextStyle
+                        )
+                    }
                 }
             }
         }
@@ -788,7 +907,7 @@ fun LiquidTabBar(
 
 /**
  * Auto-Expandable Deep Obsidian Navigation Rail for Tablet and Android TV.
- * Collapsed to 74dp (icons only) to maximize content breathing room; smoothly expands to 196dp
+ * Collapsed to 72dp (icons only) to maximize content breathing room; smoothly expands to 196dp
  * as an overlay when D-pad focus enters the rail — zero content relayout jitter at 60fps.
  */
 @Composable
@@ -796,13 +915,14 @@ fun LiquidNavRail(
     tabs: List<GlassTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    @Suppress("UNUSED_PARAMETER") hazeState: HazeState,
     isTv: Boolean,
     hasLogErrors: Boolean,
     modifier: Modifier = Modifier,
     isRunning: Boolean = false,
     isConnecting: Boolean = false,
+    isTelegramOnly: Boolean = false,
     appVersion: String = "",
+    errorTabIndex: Int = tabs.lastIndex,
     railFocusRequester: FocusRequester? = null,
     contentFocusRequester: FocusRequester? = null
 ) {
@@ -851,7 +971,7 @@ fun LiquidNavRail(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                Glass.stateColor(isRunning, isConnecting).copy(alpha = 0.28f),
+                                Glass.stateColor(isRunning, isConnecting, isTelegramOnly).copy(alpha = 0.28f),
                                 Glass.Cyan.copy(alpha = 0.18f)
                             )
                         )
@@ -862,8 +982,10 @@ fun LiquidNavRail(
                 ChihuahuaMascot(
                     isRunning = isRunning,
                     isConnecting = isConnecting,
+                    isTelegramOnly = isTelegramOnly,
                     size = 28.dp,
-                    interactive = false
+                    interactive = false,
+                    animated = false
                 )
             }
             if (labelAlpha > 0.05f) {
@@ -890,34 +1012,46 @@ fun LiquidNavRail(
             }
         }
 
-        // Center Navigation Slots
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        // Center Navigation Slots with Vertical Stretchy Liquid Lens
+        val railItemHeight = 50.dp
+        val railSlotGap = 8.dp
+        val railSlotsHeight = railItemHeight * tabs.size + railSlotGap * (tabs.size - 1).coerceAtLeast(0)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(railSlotsHeight)
         ) {
-            tabs.forEachIndexed { index, tab ->
-                val selected = index == selectedIndex
-                val interaction = remember(index) { MutableInteractionSource() }
-                val pressed by interaction.collectIsPressedAsState()
-                val focused by interaction.collectIsFocusedAsState()
-                val scale by animateFloatAsState(
-                    targetValue = when {
-                        pressed -> 0.94f
-                        focused -> 1.03f
-                        else -> 1f
-                    },
-                    animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMedium),
-                    label = "railScale$index"
-                )
-                val itemBg by animateColorAsState(
-                    targetValue = when {
-                        selected -> Color.White
-                        focused -> Color.White.copy(alpha = 0.14f)
-                        else -> Color.Transparent
-                    },
-                    animationSpec = tween(140),
-                    label = "railBg$index"
-                )
+            LiquidLensVertical(
+                slotCount = tabs.size.coerceAtLeast(1),
+                selectedIndex = selectedIndex,
+                slotHeight = railItemHeight,
+                slotGap = railSlotGap,
+                cornerRadius = 14.dp,
+                solidFill = Color.White
+            )
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(railSlotGap)
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    val selected = index == selectedIndex
+                    val interaction = remember(index) { MutableInteractionSource() }
+                    val pressed by interaction.collectIsPressedAsState()
+                    val focused by interaction.collectIsFocusedAsState()
+                    val scale by animateFloatAsState(
+                        targetValue = when {
+                            pressed -> 0.94f
+                            focused -> 1.03f
+                            else -> 1f
+                        },
+                        animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMedium),
+                        label = "railScale$index"
+                    )
+                    val itemBg by animateColorAsState(
+                        targetValue = if (focused && !selected) Color.White.copy(alpha = 0.14f) else Color.Transparent,
+                        animationSpec = tween(140),
+                        label = "railBg$index"
+                    )
                 val itemFg by animateColorAsState(
                     targetValue = when {
                         selected -> Glass.Bg
@@ -986,7 +1120,7 @@ fun LiquidNavRail(
                             if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelect(index)
                         }
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 15.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Start
                 ) {
@@ -997,7 +1131,7 @@ fun LiquidNavRail(
                             tint = itemFg,
                             modifier = Modifier.size(22.dp)
                         )
-                        if (index == tabs.lastIndex && hasLogErrors && !selected) {
+                        if (index == errorTabIndex && hasLogErrors && !selected) {
                             Box(
                                 Modifier
                                     .align(Alignment.TopEnd)
@@ -1021,25 +1155,32 @@ fun LiquidNavRail(
                 }
             }
         }
+        }
 
-        // Bottom Live VPN Status Indicator
+        // Bottom Live Service Status Indicator
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = 15.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            LivePulseDot(isActive = isRunning, isConnecting = isConnecting, size = 9.dp)
+            val railDotAccent = if (isTelegramOnly) Glass.Telegram else Glass.Green
+            Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+                LivePulseDot(isActive = isRunning, isConnecting = isConnecting, size = 9.dp, activeColor = railDotAccent)
+            }
             if (labelAlpha > 0.05f) {
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(12.dp))
                 Text(
                     text = when {
                         isConnecting -> "Подключение…"
+                        isRunning && isTelegramOnly -> "TG-прокси"
                         isRunning -> "VPN Активен"
+                        isTelegramOnly -> "TG-прокси выкл"
                         else -> "VPN Выкл"
                     },
                     color = when {
                         isConnecting -> Glass.Orange
+                        isRunning && isTelegramOnly -> Glass.Telegram
                         isRunning -> Glass.Green
                         else -> Glass.Tertiary
                     },
@@ -1059,9 +1200,8 @@ fun LiquidNavRail(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Expressive minimalist geometric Chihuahua mascot with reactive ear motion,
- * periodic organic blinks, and Liquid Glass glow synced to protection state.
- * Tapping lets the user interact directly (playful ear perk & blink).
+ * Expressive minimalist geometric Chihuahua mascot with M2 collar & glowing shield medallion,
+ * resting/alert/happy mood states, 3D pearl shading, and reactive ear motion.
  */
 @Composable
 fun ChihuahuaMascot(
@@ -1070,15 +1210,23 @@ fun ChihuahuaMascot(
     modifier: Modifier = Modifier,
     size: Dp = 84.dp,
     earWigglePulse: Float = 0f,
-    interactive: Boolean = false
+    interactive: Boolean = false,
+    animated: Boolean = true,
+    isTelegramOnly: Boolean = false,
+    showCollar: Boolean = false,
+    trackAngleRad: Float = 0f,
+    celebrationJump: Float = 0f,
+    trackAngleProvider: (() -> Float)? = null,
+    celebrationJumpProvider: (() -> Float)? = null
 ) {
     val uiForeground = LocalUiForeground.current
+    val allowMotion = animated && uiForeground
     var tapPulse by remember { mutableIntStateOf(0) }
     var isBlinking by remember { mutableStateOf(false) }
 
-    // Natural blink rhythm (automatically paused when UI is in background)
-    LaunchedEffect(uiForeground, isConnecting, tapPulse) {
-        if (!uiForeground) {
+    // Natural blink rhythm when active or tapped (paused in background, idle, or small static marks)
+    LaunchedEffect(allowMotion, isRunning, isConnecting, tapPulse) {
+        if (!allowMotion) {
             isBlinking = false
             return@LaunchedEffect
         }
@@ -1086,6 +1234,10 @@ fun ChihuahuaMascot(
             isBlinking = true
             delay(130)
             isBlinking = false
+        }
+        if (!isRunning && !isConnecting) {
+            isBlinking = false
+            return@LaunchedEffect
         }
         while (true) {
             val waitMs = if (isConnecting) 1800L else 3600L
@@ -1096,7 +1248,7 @@ fun ChihuahuaMascot(
         }
     }
 
-    val live = uiForeground && (isRunning || isConnecting)
+    val live = allowMotion && (isRunning || isConnecting)
     val motion = if (live) rememberInfiniteTransition(label = "chihuahuaMotion") else null
     val earAngleOffsetState = motion?.animateFloat(
         initialValue = -1.6f,
@@ -1113,13 +1265,7 @@ fun ChihuahuaMascot(
         animationSpec = infiniteRepeatable(tween(2800, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "mascotFloat"
     )
-    val tapScaleState = animateFloatAsState(
-        targetValue = 1f,
-        animationSpec = spring(dampingRatio = 0.4f, stiffness = Spring.StiffnessMedium),
-        label = "tapScale"
-    )
-    val accentState = animateColorAsState(Glass.stateColor(isRunning, isConnecting), tween(450), label = "mascotAccent")
-    val liveRatioState = animateFloatAsState(if (isRunning) 1f else if (isConnecting) 0.55f else 0.15f, tween(450), label = "liveRatio")
+    val accentState = animateColorAsState(Glass.stateColor(isRunning, isConnecting, isTelegramOnly), tween(450), label = "mascotAccent")
     val eyeOpennessState = animateFloatAsState(if (isBlinking) 0.12f else 1f, tween(90), label = "blink")
 
     val headPath = remember { Path() }
@@ -1127,6 +1273,13 @@ fun ChihuahuaMascot(
     val rightEarPath = remember { Path() }
     val nosePath = remember { Path() }
     val mouthPath = remember { Path() }
+    val neckPath = remember { Path() }
+    val collarPath = remember { Path() }
+    val collarBevelPath = remember { Path() }
+    val shieldPath = remember { Path() }
+    val shieldGlyphPath = remember { Path() }
+    val leftEyeArcPath = remember { Path() }
+    val rightEyeArcPath = remember { Path() }
 
     val clickMod = if (interactive) {
         Modifier.clickable(
@@ -1135,160 +1288,380 @@ fun ChihuahuaMascot(
         ) { tapPulse++ }
     } else Modifier
 
-    val accentColor = accentState.value
-    val liveRatio = liveRatioState.value
-    val headFillBrush = remember(accentColor, liveRatio) {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.96f),
-                Color(0xFFDCEEFF).copy(alpha = 0.88f),
-                accentColor.copy(alpha = 0.28f + 0.14f * liveRatio)
-            )
-        )
-    }
-    val headRimBrush = remember(accentColor) {
-        Brush.linearGradient(
-            listOf(Color.White.copy(alpha = 0.9f), accentColor.copy(alpha = 0.65f))
-        )
-    }
+    val isIdle = !isRunning && !isConnecting
+    val isConn = isConnecting
+    val isAct = isRunning
 
-    Canvas(
+    Box(
         modifier = modifier
             .size(size)
             .graphicsLayer {
-                translationY = floatYState?.value ?: 0f
-                scaleX = tapScaleState.value
-                scaleY = tapScaleState.value
+                val jump = celebrationJumpProvider?.invoke() ?: celebrationJump
+                translationY = (floatYState?.value ?: 0f) - jump * this.size.height * 0.11f
             }
             .then(clickMod)
-    ) {
-        val w = this.size.width
-        val h = this.size.height
-        val cx = w / 2f
-        val accent = accentColor
-        val eyeOpenness = eyeOpennessState.value
-        val earAngleOffset = earAngleOffsetState?.value ?: 0f
+            .drawWithCache {
+                val w = this.size.width
+                val h = this.size.height
+                val cx = w / 2f
+                val oy = if (showCollar) -h * 0.048f else 0f
+                val accent = accentState.value
+                val liveRatio = if (isAct) 1f else if (isConn) 0.55f else 0.15f
+                val secondaryAccent = if (isTelegramOnly) Color(0xFF0EA5E9) else Color(0xFF10B981)
 
-        val earLift = (if (isRunning || isConnecting) 0.03f else -0.02f) + (earAngleOffset * 0.005f) + (earWigglePulse * 0.022f)
+                val shadowY = oy + h * (if (showCollar) 0.99f else 0.94f)
+                val shadowBrush = Brush.radialGradient(
+                    colors = listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent),
+                    center = Offset(cx, shadowY),
+                    radius = w * 0.25f
+                )
 
-        // Minimal Chihuahua head path with signature tall upright ears (reused Path avoids 60fps GC)
-        headPath.apply {
-            reset()
-            moveTo(cx, h * 0.30f)
-            // Left brow & ear
-            cubicTo(cx - w * 0.09f, h * 0.30f, cx - w * 0.16f, h * 0.33f, cx - w * 0.21f, h * 0.38f)
-            // Left ear peak
-            cubicTo(
-                cx - w * 0.27f, h * (0.21f - earLift),
-                cx - w * 0.38f, h * (0.08f - earLift),
-                cx - w * 0.42f, h * (0.11f - earLift)
-            )
-            // Left ear outer sweep to cheek
-            cubicTo(cx - w * 0.45f, h * 0.14f, cx - w * 0.40f, h * 0.36f, cx - w * 0.32f, h * 0.50f)
-            // Left cheek down to rounded chin
-            cubicTo(cx - w * 0.35f, h * 0.59f, cx - w * 0.32f, h * 0.67f, cx - w * 0.25f, h * 0.74f)
-            cubicTo(cx - w * 0.16f, h * 0.83f, cx - w * 0.09f, h * 0.90f, cx, h * 0.90f)
-            // Right chin & cheek mirrored
-            cubicTo(cx + w * 0.09f, h * 0.90f, cx + w * 0.16f, h * 0.83f, cx + w * 0.25f, h * 0.74f)
-            cubicTo(cx + w * 0.32f, h * 0.67f, cx + w * 0.35f, h * 0.59f, cx + w * 0.32f, h * 0.50f)
-            // Right ear outer sweep up to peak
-            cubicTo(
-                cx + w * 0.40f, h * 0.36f,
-                cx + w * 0.45f, h * 0.14f,
-                cx + w * 0.42f, h * (0.11f + earLift * 0.5f)
-            )
-            // Right ear inner curve back to crown
-            cubicTo(
-                cx + w * 0.38f, h * (0.08f + earLift * 0.5f),
-                cx + w * 0.27f, h * (0.21f + earLift * 0.5f),
-                cx + w * 0.21f, h * 0.38f
-            )
-            cubicTo(cx + w * 0.16f, h * 0.33f, cx + w * 0.09f, h * 0.30f, cx, h * 0.30f)
-            close()
-        }
+                val neckBrush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF9BB0CC), Color(0xFF526480)),
+                    startY = oy + h * 0.80f,
+                    endY = oy + h * 0.97f
+                )
+                val collarStroke = Stroke(width = w * 0.068f, cap = StrokeCap.Round)
+                val collarBevelColor = if (!isIdle) accent.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.22f)
+                val collarBevelStroke = Stroke(width = w * 0.013f, cap = StrokeCap.Round)
+                val ringColor = Color(0xFFE2E8F0).copy(alpha = 0.68f)
+                val ringStroke = Stroke(width = w * 0.012f)
 
-        // Translucent frosted liquid glass body fill (cached Brush — zero 60fps allocations)
-        drawPath(
-            path = headPath,
-            brush = headFillBrush,
-            style = Fill
-        )
-        // Specular outline rim
-        drawPath(
-            path = headPath,
-            brush = headRimBrush,
-            style = Stroke(width = w * 0.022f, join = StrokeJoin.Round)
-        )
+                val ty = oy + h * 0.965f
+                val tw = w * 0.066f
+                val th = h * 0.072f
+                val shieldGlowBrush = Brush.radialGradient(
+                    colors = listOf(
+                        accent.copy(alpha = if (isAct) 0.65f else 0.45f),
+                        Color.Transparent
+                    ),
+                    center = Offset(cx, ty),
+                    radius = tw * 2.5f
+                )
+                val shieldFillBrush = Brush.linearGradient(
+                    colors = listOf(Color.White, accent, secondaryAccent),
+                    start = Offset(cx - tw, ty - th),
+                    end = Offset(cx + tw, ty + th)
+                )
+                val shieldStroke = Stroke(width = w * 0.012f)
+                val shieldGlyphStroke = Stroke(width = w * 0.014f, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-        // Minimal inner ear accents
-        leftEarPath.apply {
-            reset()
-            moveTo(cx - w * 0.37f, h * (0.19f - earLift))
-            cubicTo(cx - w * 0.32f, h * 0.22f, cx - w * 0.26f, h * 0.32f, cx - w * 0.24f, h * 0.41f)
-            lineTo(cx - w * 0.30f, h * 0.46f)
-            close()
-        }
-        rightEarPath.apply {
-            reset()
-            moveTo(cx + w * 0.37f, h * (0.19f + earLift * 0.5f))
-            cubicTo(cx + w * 0.32f, h * 0.22f, cx + w * 0.26f, h * 0.32f, cx + w * 0.24f, h * 0.41f)
-            lineTo(cx + w * 0.30f, h * 0.46f)
-            close()
-        }
-        val innerEarColor = accent.copy(alpha = 0.28f + 0.22f * liveRatio)
-        drawPath(leftEarPath, innerEarColor)
-        drawPath(rightEarPath, innerEarColor)
+                val headFillColors = if (isIdle) {
+                    listOf(Color(0xFFEAF1FC), Color(0xFFC8D7EC), Color(0xFF9BB2D0))
+                } else {
+                    listOf(Color.White, Color(0xFFE6F2FF), if (isTelegramOnly) Color(0xFFB5DCF6) else Color(0xFFB7E2D4))
+                }
+                val headFillBrush = Brush.radialGradient(
+                    colors = headFillColors,
+                    center = Offset(cx - w * 0.08f, oy + h * 0.43f),
+                    radius = w * 0.50f
+                )
+                val headRimBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.95f),
+                        accent.copy(alpha = if (isIdle) 0.36f else 0.86f),
+                        accent.copy(alpha = if (isIdle) 0.22f else 0.60f)
+                    ),
+                    startY = oy + h * 0.10f,
+                    endY = oy + h * 0.90f
+                )
+                val headRimStroke = Stroke(width = w * 0.022f, join = StrokeJoin.Round)
 
-        // Expressive eyes
-        val eyeY = h * 0.57f
-        val eyeOffsetX = w * 0.145f
-        val eyeRadiusX = w * 0.048f
-        val eyeRadiusY = eyeRadiusX * eyeOpenness
+                val earTopColor = if (isIdle) Color(0xFF7486AA).copy(alpha = 0.28f) else accent.copy(alpha = (0.38f + 0.22f * liveRatio).coerceAtMost(0.62f))
+                val earBotColor = if (isIdle) Color(0xFF7486AA).copy(alpha = 0.10f) else accent.copy(alpha = 0.18f)
+                val innerEarBrush = Brush.verticalGradient(
+                    colors = listOf(earTopColor, earBotColor),
+                    startY = oy + h * 0.18f,
+                    endY = oy + h * 0.46f
+                )
+                val muzzleBrush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = if (isIdle) 0.55f else 0.80f), Color.Transparent),
+                    center = Offset(cx, oy + h * 0.72f),
+                    radius = w * 0.13f
+                )
+                val browColor = if (isIdle) Color(0xFF5A6E91).copy(alpha = 0.30f) else accent.copy(alpha = 0.45f)
+                val sleepStroke = Stroke(width = w * 0.022f, cap = StrokeCap.Round)
+                val joyStroke = Stroke(width = w * 0.024f, cap = StrokeCap.Round)
+                val eyeRadiusX = if (isConn) w * 0.052f else w * 0.051f
+                val irisR = eyeRadiusX * 0.62f
+                val irisStroke = Stroke(width = eyeRadiusX * 0.30f, cap = StrokeCap.Round)
+                val irisColor = accent.copy(alpha = 0.44f)
+                val mouthStroke = Stroke(width = w * 0.021f, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-        val eyeTint = Color(0xFF0A1424)
-        drawOval(
-            color = eyeTint,
-            topLeft = Offset(cx - eyeOffsetX - eyeRadiusX, eyeY - eyeRadiusY),
-            size = Size(eyeRadiusX * 2f, eyeRadiusY * 2f)
-        )
-        drawOval(
-            color = eyeTint,
-            topLeft = Offset(cx + eyeOffsetX - eyeRadiusX, eyeY - eyeRadiusY),
-            size = Size(eyeRadiusX * 2f, eyeRadiusY * 2f)
-        )
+                onDrawBehind {
+                    val eyeOpenness = eyeOpennessState.value
+                    val earAngleOffset = earAngleOffsetState?.value ?: 0f
+                    val curTrackAngleRad = trackAngleProvider?.invoke() ?: trackAngleRad
+                    val curJump = celebrationJumpProvider?.invoke() ?: celebrationJump
 
-        // Bright glass catchlights in eyes when open
-        if (!isBlinking) {
-            val glintR = w * 0.015f
-            drawCircle(Color.White.copy(alpha = 0.9f), glintR, Offset(cx - eyeOffsetX - eyeRadiusX * 0.28f, eyeY - eyeRadiusX * 0.32f))
-            drawCircle(Color.White.copy(alpha = 0.9f), glintR, Offset(cx + eyeOffsetX - eyeRadiusX * 0.28f, eyeY - eyeRadiusX * 0.32f))
-        }
+                    // 1. Soft ambient drop shadow inside glass keycap
+                    drawOval(
+                        brush = shadowBrush,
+                        topLeft = Offset(cx - w * 0.24f, shadowY - h * 0.065f),
+                        size = Size(w * 0.48f, h * 0.13f)
+                    )
 
-        // Cute rounded triangular nose
-        nosePath.apply {
-            reset()
-            moveTo(cx - w * 0.048f, h * 0.675f)
-            cubicTo(cx - w * 0.048f, h * 0.655f, cx + w * 0.048f, h * 0.655f, cx + w * 0.048f, h * 0.675f)
-            cubicTo(cx + w * 0.048f, h * 0.705f, cx + w * 0.012f, h * 0.728f, cx, h * 0.732f)
-            cubicTo(cx - w * 0.012f, h * 0.728f, cx - w * 0.048f, h * 0.705f, cx - w * 0.048f, h * 0.675f)
-            close()
-        }
-        drawPath(nosePath, Color(0xFF0A1424))
+                    // 2. Neck + Obsidian Collar + Glowing Shield Medallion (M2)
+                    if (showCollar) {
+                        neckPath.apply {
+                            reset()
+                            moveTo(cx - w * 0.145f, oy + h * 0.79f)
+                            lineTo(cx - w * 0.145f, oy + h * 0.91f)
+                            quadraticBezierTo(cx, oy + h * 0.99f, cx + w * 0.145f, oy + h * 0.91f)
+                            lineTo(cx + w * 0.145f, oy + h * 0.79f)
+                            close()
+                        }
+                        drawPath(path = neckPath, brush = neckBrush)
 
-        // Minimal mouth / happy whisker curve
-        mouthPath.apply {
-            reset()
-            moveTo(cx, h * 0.728f)
-            lineTo(cx, h * 0.772f)
-            moveTo(cx - w * 0.052f, h * (if (isRunning) 0.775f else 0.785f))
-            quadraticBezierTo(cx, h * (if (isRunning) 0.808f else 0.790f), cx + w * 0.052f, h * (if (isRunning) 0.775f else 0.785f))
-        }
-        drawPath(
-            path = mouthPath,
-            color = Color(0xCC0A1424),
-            style = Stroke(width = w * 0.024f, cap = StrokeCap.Round)
-        )
-    }
+                        collarPath.apply {
+                            reset()
+                            moveTo(cx - w * 0.165f, oy + h * 0.84f)
+                            quadraticBezierTo(cx, oy + h * 0.955f, cx + w * 0.165f, oy + h * 0.84f)
+                        }
+                        drawPath(path = collarPath, color = Color(0xFF162236), style = collarStroke)
+
+                        collarBevelPath.apply {
+                            reset()
+                            moveTo(cx - w * 0.160f, oy + h * 0.832f)
+                            quadraticBezierTo(cx, oy + h * 0.946f, cx + w * 0.160f, oy + h * 0.832f)
+                        }
+                        drawPath(path = collarBevelPath, color = collarBevelColor, style = collarBevelStroke)
+
+                        drawCircle(
+                            color = ringColor,
+                            radius = w * 0.018f,
+                            center = Offset(cx, oy + h * 0.935f),
+                            style = ringStroke
+                        )
+
+                        if (!isIdle) {
+                            drawCircle(brush = shieldGlowBrush, radius = tw * 2.5f, center = Offset(cx, ty))
+                        }
+
+                        shieldPath.apply {
+                            reset()
+                            moveTo(cx, ty - th * 0.85f)
+                            lineTo(cx + tw, ty - th * 0.50f)
+                            quadraticBezierTo(cx + tw * 0.92f, ty + th * 0.48f, cx, ty + th * 0.92f)
+                            quadraticBezierTo(cx - tw * 0.92f, ty + th * 0.48f, cx - tw, ty - th * 0.50f)
+                            close()
+                        }
+
+                        if (isIdle) {
+                            drawPath(shieldPath, Color(0xFF334155), style = Fill)
+                            drawPath(shieldPath, Color.White.copy(alpha = 0.28f), style = shieldStroke)
+                        } else {
+                            drawPath(path = shieldPath, brush = shieldFillBrush, style = Fill)
+                            drawPath(shieldPath, Color.White.copy(alpha = 0.78f), style = shieldStroke)
+
+                            shieldGlyphPath.apply {
+                                reset()
+                                if (isTelegramOnly && isAct) {
+                                    moveTo(cx - tw * 0.42f, ty)
+                                    lineTo(cx + tw * 0.42f, ty - th * 0.25f)
+                                    lineTo(cx + tw * 0.14f, ty + th * 0.34f)
+                                    lineTo(cx - tw * 0.08f, ty + th * 0.05f)
+                                } else {
+                                    moveTo(cx - tw * 0.36f, ty + th * 0.02f)
+                                    lineTo(cx - tw * 0.08f, ty + th * 0.30f)
+                                    lineTo(cx + tw * 0.40f, ty - th * 0.24f)
+                                }
+                            }
+                            drawPath(path = shieldGlyphPath, color = Color(0xFF070B14), style = shieldGlyphStroke)
+                        }
+                    }
+
+                    // 3. Exact Original Chihuahua Head Silhouette with Tall Upright Ears
+                    val baseLift = if (isIdle) -0.020f else if (isConn) 0.030f else 0.024f
+                    val leftLift = baseLift + (earAngleOffset * 0.004f) + (earWigglePulse * 0.025f)
+                    val rightLift = baseLift + (earAngleOffset * 0.003f) - (earWigglePulse * 0.015f)
+
+                    headPath.apply {
+                        reset()
+                        moveTo(cx, oy + h * 0.30f)
+                        cubicTo(cx - w * 0.09f, oy + h * 0.30f, cx - w * 0.16f, oy + h * 0.33f, cx - w * 0.21f, oy + h * 0.38f)
+                        cubicTo(
+                            cx - w * 0.27f, oy + h * (0.21f - leftLift),
+                            cx - w * 0.38f, oy + h * (0.08f - leftLift),
+                            cx - w * 0.42f, oy + h * (0.11f - leftLift)
+                        )
+                        cubicTo(cx - w * 0.45f, oy + h * 0.14f, cx - w * 0.40f, oy + h * 0.36f, cx - w * 0.32f, oy + h * 0.50f)
+                        cubicTo(cx - w * 0.35f, oy + h * 0.59f, cx - w * 0.32f, oy + h * 0.67f, cx - w * 0.25f, oy + h * 0.74f)
+                        cubicTo(cx - w * 0.16f, oy + h * 0.83f, cx - w * 0.09f, oy + h * 0.90f, cx, oy + h * 0.90f)
+                        cubicTo(cx + w * 0.09f, oy + h * 0.90f, cx + w * 0.16f, oy + h * 0.83f, cx + w * 0.25f, oy + h * 0.74f)
+                        cubicTo(cx + w * 0.32f, oy + h * 0.67f, cx + w * 0.35f, oy + h * 0.59f, cx + w * 0.32f, oy + h * 0.50f)
+                        cubicTo(
+                            cx + w * 0.40f, oy + h * 0.36f,
+                            cx + w * 0.45f, oy + h * 0.14f,
+                            cx + w * 0.42f, oy + h * (0.11f - rightLift)
+                        )
+                        cubicTo(
+                            cx + w * 0.38f, oy + h * (0.08f - rightLift),
+                            cx + w * 0.27f, oy + h * (0.21f - rightLift),
+                            cx + w * 0.21f, oy + h * 0.38f
+                        )
+                        cubicTo(cx + w * 0.16f, oy + h * 0.33f, cx + w * 0.09f, oy + h * 0.30f, cx, oy + h * 0.30f)
+                        close()
+                    }
+                    drawPath(path = headPath, brush = headFillBrush, style = Fill)
+                    drawPath(path = headPath, brush = headRimBrush, style = headRimStroke)
+
+                    // 4. Tall Inner Ears with Soft Gradient Depth
+                    leftEarPath.apply {
+                        reset()
+                        moveTo(cx - w * 0.37f, oy + h * (0.19f - leftLift))
+                        cubicTo(cx - w * 0.32f, oy + h * 0.22f, cx - w * 0.26f, oy + h * 0.32f, cx - w * 0.24f, oy + h * 0.41f)
+                        quadraticBezierTo(cx - w * 0.27f, oy + h * 0.445f, cx - w * 0.30f, oy + h * 0.46f)
+                        quadraticBezierTo(cx - w * 0.35f, oy + h * (0.33f - leftLift * 0.5f), cx - w * 0.37f, oy + h * (0.19f - leftLift))
+                        close()
+                    }
+                    rightEarPath.apply {
+                        reset()
+                        moveTo(cx + w * 0.37f, oy + h * (0.19f - rightLift))
+                        cubicTo(cx + w * 0.32f, oy + h * 0.22f, cx + w * 0.26f, oy + h * 0.32f, cx + w * 0.24f, oy + h * 0.41f)
+                        quadraticBezierTo(cx + w * 0.27f, oy + h * 0.445f, cx + w * 0.30f, oy + h * 0.46f)
+                        quadraticBezierTo(cx + w * 0.35f, oy + h * (0.33f - rightLift * 0.5f), cx + w * 0.37f, oy + h * (0.19f - rightLift))
+                        close()
+                    }
+                    drawPath(leftEarPath, innerEarBrush)
+                    drawPath(rightEarPath, innerEarBrush)
+
+                    // 5. Subtle 3D Muzzle Cushion & Delicate Brow Hints
+                    drawOval(
+                        brush = muzzleBrush,
+                        topLeft = Offset(cx - w * 0.13f, oy + h * 0.63f),
+                        size = Size(w * 0.26f, h * 0.18f)
+                    )
+
+                    val browY = oy + h * (if (isIdle) 0.495f else if (isConn) 0.465f else 0.478f)
+                    drawOval(
+                        color = browColor,
+                        topLeft = Offset(cx - w * 0.14f - w * 0.020f, browY - h * 0.010f),
+                        size = Size(w * 0.040f, h * 0.020f)
+                    )
+                    drawOval(
+                        color = browColor,
+                        topLeft = Offset(cx + w * 0.14f - w * 0.020f, browY - h * 0.010f),
+                        size = Size(w * 0.040f, h * 0.020f)
+                    )
+
+                    // 6. Expressive Mood Eyes at Exact Original Coordinates
+                    val eyeY = oy + h * 0.57f
+                    val eyeOffsetX = w * 0.145f
+
+                    if (isIdle && showCollar) {
+                        leftEyeArcPath.apply {
+                            reset()
+                            moveTo(cx - eyeOffsetX - w * 0.044f, eyeY - h * 0.002f)
+                            quadraticBezierTo(cx - eyeOffsetX, eyeY + h * 0.032f, cx - eyeOffsetX + w * 0.044f, eyeY - h * 0.002f)
+                        }
+                        rightEyeArcPath.apply {
+                            reset()
+                            moveTo(cx + eyeOffsetX - w * 0.044f, eyeY - h * 0.002f)
+                            quadraticBezierTo(cx + eyeOffsetX, eyeY + h * 0.032f, cx + eyeOffsetX + w * 0.044f, eyeY - h * 0.002f)
+                        }
+                        drawPath(leftEyeArcPath, Color(0xFF121E34), style = sleepStroke)
+                        drawPath(rightEyeArcPath, Color(0xFF121E34), style = sleepStroke)
+                    } else if (isAct && curJump > 0.30f) {
+                        leftEyeArcPath.apply {
+                            reset()
+                            moveTo(cx - eyeOffsetX - w * 0.045f, eyeY + h * 0.012f)
+                            quadraticBezierTo(cx - eyeOffsetX, eyeY - h * 0.036f, cx - eyeOffsetX + w * 0.045f, eyeY + h * 0.012f)
+                        }
+                        rightEyeArcPath.apply {
+                            reset()
+                            moveTo(cx + eyeOffsetX - w * 0.045f, eyeY + h * 0.012f)
+                            quadraticBezierTo(cx + eyeOffsetX, eyeY - h * 0.036f, cx + eyeOffsetX + w * 0.045f, eyeY + h * 0.012f)
+                        }
+                        drawPath(leftEyeArcPath, Color(0xFF0A1424), style = joyStroke)
+                        drawPath(rightEyeArcPath, Color(0xFF0A1424), style = joyStroke)
+                    } else {
+                        val eyeRadiusY = (eyeRadiusX * (if (isConn) 1.06f else 1.04f * eyeOpenness)).coerceAtLeast(w * 0.008f)
+                        val lookX = if (isConn) cos(curTrackAngleRad) * w * 0.013f else 0f
+                        val lookY = if (isConn) sin(curTrackAngleRad) * w * 0.013f else 0f
+
+                        val eyeTint = Color(0xFF08101E)
+                        drawOval(
+                            color = eyeTint,
+                            topLeft = Offset(cx - eyeOffsetX - eyeRadiusX, eyeY - eyeRadiusY),
+                            size = Size(eyeRadiusX * 2f, eyeRadiusY * 2f)
+                        )
+                        drawOval(
+                            color = eyeTint,
+                            topLeft = Offset(cx + eyeOffsetX - eyeRadiusX, eyeY - eyeRadiusY),
+                            size = Size(eyeRadiusX * 2f, eyeRadiusY * 2f)
+                        )
+
+                        if (eyeRadiusY > w * 0.020f) {
+                            drawArc(
+                                color = irisColor,
+                                startAngle = 15f,
+                                sweepAngle = 150f,
+                                useCenter = false,
+                                topLeft = Offset(cx - eyeOffsetX + lookX * 0.5f - irisR, eyeY + lookY * 0.5f - irisR * 0.65f),
+                                size = Size(irisR * 2f, irisR * 2f),
+                                style = irisStroke
+                            )
+                            drawArc(
+                                color = irisColor,
+                                startAngle = 15f,
+                                sweepAngle = 150f,
+                                useCenter = false,
+                                topLeft = Offset(cx + eyeOffsetX + lookX * 0.5f - irisR, eyeY + lookY * 0.5f - irisR * 0.65f),
+                                size = Size(irisR * 2f, irisR * 2f),
+                                style = irisStroke
+                            )
+
+                            val glintBig = w * 0.016f
+                            val glintMini = w * 0.007f
+                            drawCircle(Color.White, glintBig, Offset(cx - eyeOffsetX - eyeRadiusX * 0.28f + lookX, eyeY - eyeRadiusY * 0.30f + lookY))
+                            drawCircle(Color.White, glintBig, Offset(cx + eyeOffsetX - eyeRadiusX * 0.28f + lookX, eyeY - eyeRadiusY * 0.30f + lookY))
+                            drawCircle(Color.White.copy(alpha = 0.86f), glintMini, Offset(cx - eyeOffsetX + eyeRadiusX * 0.28f + lookX, eyeY + eyeRadiusY * 0.24f + lookY))
+                            drawCircle(Color.White.copy(alpha = 0.86f), glintMini, Offset(cx + eyeOffsetX + eyeRadiusX * 0.28f + lookX, eyeY + eyeRadiusY * 0.24f + lookY))
+                        }
+                    }
+
+                    // 7. Cute Original Nose + Micro Highlight & Warm W-Smile
+                    nosePath.apply {
+                        reset()
+                        moveTo(cx - w * 0.046f, oy + h * 0.675f)
+                        cubicTo(cx - w * 0.046f, oy + h * 0.655f, cx + w * 0.046f, oy + h * 0.655f, cx + w * 0.046f, oy + h * 0.675f)
+                        cubicTo(cx + w * 0.046f, oy + h * 0.705f, cx + w * 0.012f, oy + h * 0.728f, cx, oy + h * 0.732f)
+                        cubicTo(cx - w * 0.012f, oy + h * 0.728f, cx - w * 0.046f, oy + h * 0.705f, cx - w * 0.046f, oy + h * 0.675f)
+                        close()
+                    }
+                    drawPath(nosePath, Color(0xFF0A1424))
+
+                    drawOval(
+                        color = Color.White.copy(alpha = 0.75f),
+                        topLeft = Offset(cx - w * 0.025f, oy + h * 0.667f),
+                        size = Size(w * 0.024f, h * 0.012f)
+                    )
+
+                    mouthPath.apply {
+                        reset()
+                        moveTo(cx, oy + h * 0.728f)
+                        lineTo(cx, oy + h * 0.770f)
+                        when {
+                            isIdle -> {
+                                moveTo(cx - w * 0.042f, oy + h * 0.782f)
+                                quadraticBezierTo(cx, oy + h * 0.790f, cx + w * 0.042f, oy + h * 0.782f)
+                            }
+                            isConn -> {
+                                moveTo(cx - w * 0.036f, oy + h * 0.784f)
+                                quadraticBezierTo(cx, oy + h * 0.778f, cx + w * 0.036f, oy + h * 0.784f)
+                            }
+                            else -> {
+                                moveTo(cx - w * 0.054f, oy + h * 0.775f)
+                                quadraticBezierTo(cx - w * 0.026f, oy + h * 0.808f, cx, oy + h * 0.776f)
+                                quadraticBezierTo(cx + w * 0.026f, oy + h * 0.808f, cx + w * 0.054f, oy + h * 0.775f)
+                            }
+                        }
+                    }
+                    drawPath(path = mouthPath, color = Color(0xD60A1424), style = mouthStroke)
+                }
+            }
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1321,7 +1694,7 @@ fun GlassGroup(
 }
 
 @Composable
-fun GlassDivider(startIndent: Dp = 58.dp) {
+fun GlassDivider(startIndent: Dp = 60.dp) {
     Box(
         Modifier
             .padding(start = startIndent)
@@ -1387,7 +1760,7 @@ fun GlassListRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = 52.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(highlight)
             .border(2.2.dp, Color.White.copy(alpha = focusBorderAlpha), RoundedCornerShape(14.dp))
@@ -1397,7 +1770,7 @@ fun GlassListRow(
                     onClick()
                 } else Modifier
             )
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
@@ -1406,21 +1779,25 @@ fun GlassListRow(
         }
         Column(Modifier.weight(1f)) {
             Text(
-                title,
+                text = title,
                 color = Glass.Label,
                 fontSize = 15.sp,
+                lineHeight = 19.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                style = Glass.CompactTextStyle
             )
             if (subtitle != null) {
+                Spacer(Modifier.height(3.dp))
                 Text(
-                    subtitle,
+                    text = subtitle,
                     color = Glass.Secondary,
                     fontSize = 12.sp,
+                    lineHeight = 15.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = 16.sp
+                    style = Glass.CompactTextStyle
                 )
             }
         }
@@ -1434,7 +1811,15 @@ fun GlassListRow(
                 },
                 label = "rowValue"
             ) { v ->
-                Text(v, color = valueColor, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = v,
+                    color = valueColor,
+                    fontSize = 14.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = Glass.CompactTextStyle
+                )
             }
         }
         if (trailing != null) {
@@ -1476,9 +1861,20 @@ fun GlassBadge(text: String, color: Color, modifier: Modifier = Modifier) {
             .clip(CircleShape)
             .background(color.copy(alpha = 0.18f))
             .border(0.8.dp, color.copy(alpha = 0.38f), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(text, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+        Text(
+            text = text,
+            color = color,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            softWrap = false,
+            style = Glass.CompactTextStyle
+        )
     }
 }
 
@@ -1538,6 +1934,7 @@ private fun buildHeroAuroraMaskBitmap(): ImageBitmap {
 
 @Composable
 fun LiquidBackground(accent: Color, modifier: Modifier = Modifier, energy: Float = 1f) {
+    val accentState = animateColorAsState(accent, tween(500), label = "bgAccent")
     val energyState = animateFloatAsState(energy, tween(550, easing = FastOutSlowInEasing), label = "energy")
 
     Box(
@@ -1554,7 +1951,7 @@ fun LiquidBackground(accent: Color, modifier: Modifier = Modifier, energy: Float
                     image = UiBitmapCache.getHeroAuroraMask(),
                     dstSize = dst,
                     alpha = (0.16f + 0.16f * energyState.value).coerceIn(0f, 1f),
-                    colorFilter = ColorFilter.tint(accent),
+                    colorFilter = ColorFilter.tint(accentState.value),
                     filterQuality = FilterQuality.Low
                 )
             }
@@ -1566,12 +1963,14 @@ fun SonarPulseRings(
     isActive: Boolean,
     isConnecting: Boolean,
     modifier: Modifier = Modifier,
-    baseSize: Dp = 140.dp
+    baseSize: Dp = 140.dp,
+    activeColor: Color = Glass.Green,
+    shape: Shape = CircleShape
 ) {
     val uiForeground = LocalUiForeground.current
     if (!uiForeground || (!isActive && !isConnecting)) return
     val ringColor by animateColorAsState(
-        targetValue = if (isConnecting) Glass.Orange else Glass.Green,
+        targetValue = if (isConnecting) Glass.Orange else activeColor,
         animationSpec = tween(300),
         label = "ringColor"
     )
@@ -1600,14 +1999,19 @@ fun SonarPulseRings(
                         scaleY = s
                         alpha = (1f - p) * 0.55f
                     }
-                    .border(1.4.dp, ringColor, CircleShape)
+                    .border(1.4.dp, ringColor, shape)
             )
         }
     }
 }
 
 @Composable
-fun LivePulseDot(isActive: Boolean, isConnecting: Boolean, size: Dp = 8.dp) {
+fun LivePulseDot(
+    isActive: Boolean,
+    isConnecting: Boolean,
+    size: Dp = 8.dp,
+    activeColor: Color = Glass.Green
+) {
     val live = LocalUiForeground.current && (isActive || isConnecting)
     val transition = if (live) rememberInfiniteTransition(label = "dot") else null
     val pulseState = transition?.animateFloat(
@@ -1616,7 +2020,7 @@ fun LivePulseDot(isActive: Boolean, isConnecting: Boolean, size: Dp = 8.dp) {
     val color by animateColorAsState(
         targetValue = when {
             isConnecting -> Glass.Orange
-            isActive -> Glass.Green
+            isActive -> activeColor
             else -> Glass.Tertiary
         },
         animationSpec = tween(250),
@@ -1652,10 +2056,12 @@ fun GlassProgressBar(
         animationSpec = tween(300, easing = FastOutSlowInEasing),
         label = "progress"
     )
-    val shimmer = rememberInfiniteTransition(label = "shimmer")
-    val xState = shimmer.animateFloat(
-        0f, 1f, infiniteRepeatable(tween(1500, easing = LinearEasing)), label = "shimmerX"
-    )
+    val uiForeground = LocalUiForeground.current
+    val xState = if (uiForeground) {
+        rememberInfiniteTransition(label = "shimmer").animateFloat(
+            0f, 1f, infiniteRepeatable(tween(1500, easing = LinearEasing)), label = "shimmerX"
+        )
+    } else null
     Column(modifier) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -1690,7 +2096,7 @@ fun GlassProgressBar(
                             cornerRadius = corner
                         )
                         // Smooth clipped highlight sweep (no edge clamping/sticking)
-                        if (barW > 12f) {
+                        if (barW > 12f && xState != null) {
                             val bandW = (barW * 0.30f).coerceIn(24f, 96f)
                             val sweepX = -bandW + (barW + bandW * 2f) * xState.value
                             clipRect(left = 0f, top = 0f, right = barW, bottom = size.height) {
@@ -1720,7 +2126,12 @@ fun GlassLargeTitle(text: String, modifier: Modifier = Modifier) {
     ) { t ->
         Text(
             t,
-            style = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.7).sp),
+            style = Glass.CompactTextStyle.copy(
+                fontSize = 28.sp,
+                lineHeight = 32.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.7).sp
+            ),
             color = Glass.Label,
             maxLines = 1
         )

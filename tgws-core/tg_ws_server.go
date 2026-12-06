@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -205,6 +206,39 @@ type TgWsServer struct {
 	cfHttpWins       int
 	tcpCooldown      map[string]time.Time
 	tcpFailures      map[string]int
+	totalConns       atomic.Int64
+	wsDirectConns    atomic.Int64
+	cfFallbackConns  atomic.Int64
+	tcpFallbackConns atomic.Int64
+}
+
+// TgWsStatsSnapshot holds live MTProto proxy telemetry counters.
+type TgWsStatsSnapshot struct {
+	ActiveConns      int   `json:"tg_active_conns"`
+	TotalConns       int64 `json:"tg_total_conns"`
+	WsDirectConns    int64 `json:"tg_ws_direct"`
+	CfFallbackConns  int64 `json:"tg_cf_fallback"`
+	TcpFallbackConns int64 `json:"tg_tcp_fallback"`
+	PoolReady        int   `json:"tg_pool_ready"`
+}
+
+// StatsSnapshot returns a thread-safe snapshot of MTProto proxy counters and warm WS pool size.
+func (s *TgWsServer) StatsSnapshot() TgWsStatsSnapshot {
+	s.mu.Lock()
+	active := len(s.activeConns)
+	poolReady := 0
+	for _, entries := range s.wsPool {
+		poolReady += len(entries)
+	}
+	s.mu.Unlock()
+	return TgWsStatsSnapshot{
+		ActiveConns:      active,
+		TotalConns:       s.totalConns.Load(),
+		WsDirectConns:    s.wsDirectConns.Load(),
+		CfFallbackConns:  s.cfFallbackConns.Load(),
+		TcpFallbackConns: s.tcpFallbackConns.Load(),
+		PoolReady:        poolReady,
+	}
 }
 
 // NewTgWsServer creates a new MTProto WebSocket proxy server.
@@ -432,6 +466,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 	}
 
 	_ = client.SetDeadline(time.Time{})
+	s.totalConns.Add(1)
 
 	dc, isMedia, isTestDc := parseTelegramDc(rawDc)
 	relayDcIdx := int16(dc)
@@ -461,6 +496,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 	wsConn, route := s.connectDirectWs(dc, isMedia, isTestDc)
 	if wsConn != nil {
 		if err := wsConn.WriteMessage(websocket.BinaryMessage, relayInit); err == nil {
+			s.wsDirectConns.Add(1)
 			s.bridgeWsSession(client, wsConn, route, dc, mediaTag+testTag, protoTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
 			return
 		}
@@ -472,6 +508,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 		cfWs, cfRoute, err := s.connectCfWsFallback(dc)
 		if err == nil && cfWs != nil {
 			if err := cfWs.WriteMessage(websocket.BinaryMessage, relayInit); err == nil {
+				s.cfFallbackConns.Add(1)
 				s.bridgeWsSession(client, cfWs, cfRoute, dc, mediaTag+testTag, protoTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
 				return
 			}
@@ -482,6 +519,7 @@ func (s *TgWsServer) handleConnectionWithPrefix(client net.Conn, prefix []byte) 
 	// Tier 3: Direct TCP Obfuscated2 Fallback
 	tcpConn, err := s.connectTcpFallback(dc, isTestDc, relayInit)
 	if err == nil && tcpConn != nil {
+		s.tcpFallbackConns.Add(1)
 		s.bridgeTcpSession(client, tcpConn, dc, mediaTag+testTag, cltDecryptor, cltEncryptor, tgEncryptor, tgDecryptor, started)
 		return
 	}

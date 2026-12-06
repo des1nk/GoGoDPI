@@ -88,6 +88,7 @@ import com.gogodpi.app.benchmark.SmartOptimizationResult
 import com.gogodpi.app.benchmark.StrategyBenchmarkManager
 import com.gogodpi.app.model.AppSettingsManager
 import com.gogodpi.app.model.DpiStrategy
+import com.gogodpi.app.model.OperationMode
 import com.gogodpi.app.model.UserCustomStrategy
 import com.gogodpi.app.service.GoGoQuickSettingsTileService
 import com.gogodpi.app.service.GoGoVpnService
@@ -122,7 +123,6 @@ import com.gogodpi.app.ui.screens.ProxyType
 import com.gogodpi.app.ui.screens.SettingsTab
 import com.gogodpi.app.ui.screens.StrategyTab
 import com.gogodpi.app.ui.screens.TelegramProxyDialog
-import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -135,15 +135,25 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            triggerVpnService()
+            previousRunningModeOnSwitch = null
+            settings.operationMode = pendingMode
+            modeSyncTick++
+            triggerService()
         } else {
-            Toast.makeText(this, "Разрешение на VPN необходимо для работы обхода", Toast.LENGTH_SHORT).show()
+            previousRunningModeOnSwitch?.let { prev ->
+                settings.operationMode = prev
+                previousRunningModeOnSwitch = null
+                modeSyncTick++
+            }
+            Toast.makeText(this, "Разрешение на VPN необходимо для режима полной защиты", Toast.LENGTH_SHORT).show()
         }
     }
 
     private val settings by lazy { AppSettingsManager.getInstance(applicationContext) }
     private val benchmarkManager by lazy { StrategyBenchmarkManager(applicationContext) }
 
+    private var pendingMode: OperationMode = OperationMode.FULL_VPN
+    private var previousRunningModeOnSwitch: OperationMode? = null
     private var pendingStrategyName: String = ""
     private var pendingPort: Int = 1443
     private var pendingSecret: String = AppSettingsManager.DEFAULT_MTPROTO_SECRET
@@ -151,6 +161,7 @@ class MainActivity : ComponentActivity() {
 
     private var isUiForeground by mutableStateOf(true)
     private var uiTrimVersion by mutableIntStateOf(0)
+    private var modeSyncTick by mutableIntStateOf(0)
 
     override fun onStart() {
         super.onStart()
@@ -196,6 +207,7 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
+        pendingMode = settings.operationMode
         pendingStrategyName = settings.selectedStrategyName
         pendingPort = settings.proxyPort
         pendingSecret = settings.secretHex
@@ -211,8 +223,10 @@ class MainActivity : ComponentActivity() {
                         settings = settings,
                         benchmarkManager = benchmarkManager,
                         uiTrimVersion = uiTrimVersion,
-                    onToggleService = { start, strategy, port, secret, args ->
+                        modeSyncTick = modeSyncTick,
+                    onToggleService = { start, mode, strategy, port, secret, args ->
                         if (start) {
+                            pendingMode = mode
                             pendingStrategyName = strategy
                             pendingPort = port
                             pendingSecret = secret
@@ -223,11 +237,28 @@ class MainActivity : ComponentActivity() {
                             settings.secretHex = secret
                             settings.customArgs = args
 
-                            val prepareIntent = VpnService.prepare(this)
-                            if (prepareIntent != null) {
-                                vpnPermissionLauncher.launch(prepareIntent)
+                            if (mode == OperationMode.TELEGRAM_ONLY) {
+                                previousRunningModeOnSwitch = null
+                                settings.operationMode = OperationMode.TELEGRAM_ONLY
+                                modeSyncTick++
+                                triggerService()
                             } else {
-                                triggerVpnService()
+                                val prepareIntent = VpnService.prepare(this)
+                                if (prepareIntent != null) {
+                                    previousRunningModeOnSwitch = if (GoGoVpnService.serviceRunning.value &&
+                                        GoGoVpnService.activeMode.value == OperationMode.TELEGRAM_ONLY
+                                    ) {
+                                        OperationMode.TELEGRAM_ONLY
+                                    } else {
+                                        null
+                                    }
+                                    vpnPermissionLauncher.launch(prepareIntent)
+                                } else {
+                                    previousRunningModeOnSwitch = null
+                                    settings.operationMode = OperationMode.FULL_VPN
+                                    modeSyncTick++
+                                    triggerService()
+                                }
                             }
                         } else {
                             val intent = Intent(this, GoGoVpnService::class.java).apply {
@@ -276,16 +307,22 @@ class MainActivity : ComponentActivity() {
         launchIntent.removeExtra(EXTRA_START_VPN_FROM_TILE)
         if (GoGoVpnService.serviceRunning.value) return
 
+        pendingMode = settings.operationMode
         pendingStrategyName = settings.selectedStrategyName
         pendingPort = settings.proxyPort
         pendingSecret = settings.secretHex
         pendingCustomArgs = settings.customArgs
 
+        if (pendingMode == OperationMode.TELEGRAM_ONLY) {
+            triggerService()
+            return
+        }
+
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            triggerVpnService()
+            triggerService()
         }
     }
 
@@ -315,15 +352,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun triggerVpnService() {
+    private fun triggerService() {
         val intent = Intent(this, GoGoVpnService::class.java).apply {
             action = GoGoVpnService.ACTION_START
+            putExtra(GoGoVpnService.EXTRA_MODE, pendingMode.name)
             putExtra(GoGoVpnService.EXTRA_STRATEGY, pendingStrategyName)
             putExtra(GoGoVpnService.EXTRA_PORT, pendingPort)
             putExtra(GoGoVpnService.EXTRA_SECRET, pendingSecret)
             putExtra(GoGoVpnService.EXTRA_CUSTOM_ARGS, pendingCustomArgs)
         }
-        startService(intent)
+        startForegroundService(intent)
     }
 
     private fun openTelegram(
@@ -397,7 +435,8 @@ fun MainAppScreen(
     settings: AppSettingsManager,
     benchmarkManager: StrategyBenchmarkManager,
     uiTrimVersion: Int = 0,
-    onToggleService: (Boolean, String, Int, String, String) -> Unit,
+    modeSyncTick: Int = 0,
+    onToggleService: (Boolean, OperationMode, String, Int, String, String) -> Unit,
     onHotSwitchStrategy: (String, String) -> Unit,
     onRefreshWatchdog: () -> Unit,
     onOpenTelegram: (ProxyType, Int, String) -> Unit,
@@ -407,6 +446,7 @@ fun MainAppScreen(
     val layout = rememberAppLayoutProfile()
 
     val isRunning by GoGoVpnService.serviceRunning.collectAsState()
+    val activeServiceMode by GoGoVpnService.activeMode.collectAsState()
     val statusText by GoGoVpnService.serviceStatus.collectAsState()
     val connectedSinceMs by GoGoVpnService.connectedSinceMs.collectAsState()
     val hasLogErrors by GoGoVpnService.hasLogErrors.collectAsState()
@@ -424,6 +464,11 @@ fun MainAppScreen(
     var customArgs by remember { mutableStateOf(settings.customArgs) }
     var userConfigs by remember { mutableStateOf(settings.getUserStrategies()) }
     var settingsVersion by remember { mutableIntStateOf(0) }
+    var selectedMode by remember(settingsVersion, modeSyncTick) { mutableStateOf(settings.operationMode) }
+
+    val displayMode = if (isRunning) activeServiceMode else selectedMode
+    val isTgOnlyUi = displayMode == OperationMode.TELEGRAM_ONLY
+    val isTelegramOnlyRunning = isRunning && activeServiceMode == OperationMode.TELEGRAM_ONLY
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var lastOptSummary by rememberSaveable { mutableStateOf<String?>(null) }
@@ -432,13 +477,21 @@ fun MainAppScreen(
         selectedTabIndex = 0
     }
 
-    val appTabs = remember {
-        listOf(
-            GlassTab("Защита", Icons.Default.Shield),
-            GlassTab("Стратегии", Icons.Default.Tune),
-            GlassTab("Настройки", Icons.Default.Settings),
-            GlassTab("Монитор", Icons.Default.MonitorHeart)
-        )
+    val appTabs = remember(layout.isWide) {
+        if (layout.isWide) {
+            listOf(
+                GlassTab("Защита", Icons.Default.Shield),
+                GlassTab("Стратегии", Icons.Default.Tune),
+                GlassTab("Монитор", Icons.Default.MonitorHeart),
+                GlassTab("Настройки", Icons.Default.Settings)
+            )
+        } else {
+            listOf(
+                GlassTab("Защита", Icons.Default.Shield),
+                GlassTab("Стратегии", Icons.Default.Tune),
+                GlassTab("Настройки", Icons.Default.Settings)
+            )
+        }
     }
 
     var showTelegramProxyDialog by remember { mutableStateOf(false) }
@@ -473,9 +526,8 @@ fun MainAppScreen(
     val railFocusRequester = remember { FocusRequester() }
     val heroFocusRequester = remember { FocusRequester() }
     val strategiesFocusRequester = remember { FocusRequester() }
+    val monitorFocusRequester = remember { FocusRequester() }
     val settingsFocusRequester = remember { FocusRequester() }
-    val diagnosticsFocusRequester = remember { FocusRequester() }
-    val hazeState = remember { HazeState() }
 
     val activeTitle = remember(selectedStrategyName, userConfigs) {
         val userCfg = userConfigs.find { it.id == selectedStrategyName || it.name == selectedStrategyName }
@@ -486,9 +538,10 @@ fun MainAppScreen(
             builtIn?.title ?: selectedStrategyName
         }
     }
+
     val backupTitle = remember(settingsVersion, selectedStrategyName) {
-        val bName = settings.backupStrategyName
-        val resolved = DpiStrategy.findByNameOrAlias(bName)
+        val backupName = settings.backupStrategyName
+        val resolved = DpiStrategy.findByNameOrAlias(backupName)
             ?: DpiStrategy.entries.firstOrNull { it != DpiStrategy.CUSTOM && it.name != selectedStrategyName }
             ?: DpiStrategy.TV_ULTRA
         resolved.title
@@ -505,7 +558,7 @@ fun MainAppScreen(
         }
 
         if (settings.autoConnectOnOpen && !isRunning) {
-            onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+            onToggleService(true, settings.operationMode, selectedStrategyName, proxyPort, secretHex, customArgs)
         }
     }
 
@@ -515,31 +568,59 @@ fun MainAppScreen(
         settings.selectedStrategyName = name
         settings.customArgs = rawArgs
 
-        if (isRunning) {
+        if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
             onHotSwitchStrategy(name, rawArgs)
         }
     }
 
     fun switchToBackupStrategy() {
-        val prevName = selectedStrategyName
-        val backupStrat = DpiStrategy.findByNameOrAlias(settings.backupStrategyName)
-            ?.takeIf { it.name != prevName }
-            ?: DpiStrategy.entries.firstOrNull { it != DpiStrategy.CUSTOM && it.name != prevName }
+        val backupName = settings.backupStrategyName
+        val backupStrat = DpiStrategy.findByNameOrAlias(backupName)
+            ?: DpiStrategy.entries.firstOrNull { it != DpiStrategy.CUSTOM && it.name != selectedStrategyName }
             ?: DpiStrategy.TV_ULTRA
-        settings.backupStrategyName = prevName
-        settingsVersion++
+        val prevName = selectedStrategyName
+        if (prevName != backupStrat.name) {
+            settings.backupStrategyName = prevName
+            settingsVersion++
+        }
         applyStrategySelection(backupStrat.name, backupStrat.rawArgs)
         Toast.makeText(context, "Переключено на: ${backupStrat.title}", Toast.LENGTH_SHORT).show()
     }
 
+    fun changeOperationMode(newMode: OperationMode) {
+        if (newMode == displayMode) return
+        if (isRunning) {
+            val toastText = if (newMode == OperationMode.TELEGRAM_ONLY) {
+                "Переключение в режим «Только Telegram» (без VPN)…"
+            } else {
+                "Переключение в режим полной защиты (VPN)…"
+            }
+            Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+            onToggleService(true, newMode, selectedStrategyName, proxyPort, secretHex, customArgs)
+        } else {
+            selectedMode = newMode
+            settings.operationMode = newMode
+            settingsVersion++
+            GoGoQuickSettingsTileService.requestTileUpdate(context)
+        }
+    }
+
+    fun showTelegramOnlyBenchmarkBlockedToast() {
+        Toast.makeText(
+            context,
+            "Тест стратегий недоступен при активном режиме «Только Telegram»",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     val isConnecting = statusText.contains("Подключение", ignoreCase = true)
-    val stateAccent by animateColorAsState(
-        targetValue = Glass.stateColor(isRunning, isConnecting),
-        animationSpec = tween(500),
-        label = "stateAccent"
-    )
+    val stateAccentTarget = Glass.stateColor(isRunning, isConnecting, isTgOnlyUi)
 
     fun runSmartOptimization() {
+        if (isTelegramOnlyRunning) {
+            showTelegramOnlyBenchmarkBlockedToast()
+            return
+        }
         if (isSmartOptimizing) return
         isSmartOptimizing = true
         smartOptProgress = 0f
@@ -572,6 +653,7 @@ fun MainAppScreen(
                         } else {
                             onToggleService(
                                 true,
+                                OperationMode.FULL_VPN,
                                 res.bestStrategy.name,
                                 proxyPort,
                                 secretHex,
@@ -606,13 +688,13 @@ fun MainAppScreen(
         )
     }
 
-    val activeScreenKey = selectedTabIndex.coerceIn(0, 3)
+    val activeScreenKey = selectedTabIndex.coerceIn(0, appTabs.lastIndex)
 
     val activeContentFocusRequester = when (activeScreenKey) {
         0 -> heroFocusRequester
         1 -> strategiesFocusRequester
-        2 -> settingsFocusRequester
-        else -> diagnosticsFocusRequester
+        2 -> if (layout.isWide) monitorFocusRequester else settingsFocusRequester
+        else -> settingsFocusRequester
     }
 
     // Lazy-mount each tab once and keep it alive in memory so switching tabs on Android TV
@@ -671,7 +753,7 @@ fun MainAppScreen(
     Box(modifier = Modifier.fillMaxSize().background(Glass.Bg)) {
         // ── 1. Deep Obsidian + Dynamic Ambient Glow Background ──────────────
         LiquidBackground(
-            accent = stateAccent,
+            accent = stateAccentTarget,
             energy = if (isRunning || isConnecting) 1f else 0.4f
         )
 
@@ -718,8 +800,8 @@ fun MainAppScreen(
                         val headerTitle = when (activeScreenKey) {
                             0 -> if (layout.isWide) "Центр управления" else "GoGoDPI"
                             1 -> "Стратегии обхода"
-                            2 -> "Настройки"
-                            else -> "Монитор Core v2"
+                            2 -> if (layout.isWide) "Монитор" else "Настройки"
+                            else -> "Настройки"
                         }
                         GlassLargeTitle(headerTitle)
                     }
@@ -727,6 +809,7 @@ fun MainAppScreen(
                     val statusTint by animateColorAsState(
                         targetValue = when {
                             isConnecting -> Glass.Orange.copy(alpha = 0.16f)
+                            isRunning && isTgOnlyUi -> Glass.Telegram.copy(alpha = 0.18f)
                             isRunning -> Glass.Green.copy(alpha = 0.16f)
                             else -> Color.White.copy(alpha = 0.05f)
                         },
@@ -740,7 +823,7 @@ fun MainAppScreen(
                                 if (activeScreenKey != 0) {
                                     selectedTabIndex = 0
                                 } else {
-                                    onToggleService(!isRunning, selectedStrategyName, proxyPort, secretHex, customArgs)
+                                    onToggleService(!isRunning, displayMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                                 }
                             }
                         },
@@ -749,10 +832,15 @@ fun MainAppScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            LivePulseDot(isActive = isRunning, isConnecting = isConnecting)
+                            LivePulseDot(
+                                isActive = isRunning,
+                                isConnecting = isConnecting,
+                                activeColor = if (isTgOnlyUi) Glass.Telegram else Glass.Green
+                            )
                             Spacer(Modifier.width(6.dp))
                             val label = when {
                                 isConnecting -> "Подключение"
+                                isRunning && isTgOnlyUi -> "TG-прокси"
                                 isRunning -> "Защищено"
                                 else -> "Выкл"
                             }
@@ -765,11 +853,16 @@ fun MainAppScreen(
                                     text = txt,
                                     color = when {
                                         isConnecting -> Glass.Orange
+                                        isRunning && isTgOnlyUi -> Glass.Telegram
                                         isRunning -> Glass.Green
                                         else -> Glass.Secondary
                                     },
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
+                                    lineHeight = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = Glass.CompactTextStyle
                                 )
                             }
                         }
@@ -794,6 +887,8 @@ fun MainAppScreen(
                     DashboardTab(
                         settings = settings,
                         settingsVersion = settingsVersion,
+                        operationMode = displayMode,
+                        proxyPort = proxyPort,
                         uiProfile = layout,
                         isRunning = isRunning,
                         isConnecting = isConnecting,
@@ -808,21 +903,24 @@ fun MainAppScreen(
                         heroFocusRequester = heroFocusRequester,
                         railFocusRequester = if (layout.isWide) railFocusRequester else null,
                         contentPadding = screenPadding,
+                        onChangeOperationMode = { changeOperationMode(it) },
                         onTogglePower = {
                             if (isRunning) {
-                                onToggleService(false, selectedStrategyName, proxyPort, secretHex, customArgs)
+                                onToggleService(false, displayMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                             } else {
-                                onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+                                onToggleService(true, selectedMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                             }
                         },
                         onSmartTune = { runSmartOptimization() },
-                        onSwitchBackup = { switchToBackupStrategy() },
                         onOpenTelegramProxy = { showTelegramProxyDialog = true },
+                        onQuickConnectTelegram = { onOpenTelegram(ProxyType.MTPROTO, proxyPort, secretHex) },
+                        onCopyTelegramLink = { onCopyText("tg://proxy?server=127.0.0.1&port=$proxyPort&secret=$secretHex") },
                         onOpenStrategies = { selectedTabIndex = 1 },
+                        onSwitchBackup = { switchToBackupStrategy() },
                         onOpenDns = { showDnsDialog = true },
                         onOpenMtu = { showMtuDialog = true },
-                        onOpenSplitTunnel = { showSplitTunnelDialog = true },
-                        onOpenWatchdog = { showWatchdogDialog = true }
+                        onOpenWatchdog = { showWatchdogDialog = true },
+                        onOpenSplitTunnel = { showSplitTunnelDialog = true }
                     )
                 }
 
@@ -839,6 +937,7 @@ fun MainAppScreen(
                         currentStratName = currentStratName,
                         testResults = testResults,
                         bestStrategy = bestStratFound,
+                        isTelegramOnlyRunning = isTelegramOnlyRunning,
                         contentPadding = screenPadding,
                         entryFocusRequester = strategiesFocusRequester,
                         railFocusRequester = if (layout.isWide) railFocusRequester else null,
@@ -850,28 +949,35 @@ fun MainAppScreen(
                             settings.deleteUserStrategy(id)
                             userConfigs = settings.getUserStrategies()
                         },
-                        onSynthesizeSuccess = { showSynthesizedDialog = it }
+                        onSynthesizeSuccess = { showSynthesizedDialog = it },
+                        onTelegramOnlyBlocked = { showTelegramOnlyBenchmarkBlockedToast() }
                     )
                 }
 
-                TabSlot(2) {
+                @Composable
+                fun SettingsTabContent() {
                     SettingsTab(
                         settings = settings,
                         settingsVersion = settingsVersion,
+                        operationMode = displayMode,
+                        isRunning = isRunning,
+                        isTelegramOnly = isTgOnlyUi,
+                        hasLogErrors = hasLogErrors,
                         uiProfile = layout,
                         appVersion = appVersion,
                         contentPadding = screenPadding,
                         entryFocusRequester = settingsFocusRequester,
                         railFocusRequester = if (layout.isWide) railFocusRequester else null,
+                        onChangeOperationMode = { changeOperationMode(it) },
                         onBypassLanChanged = {
                             settingsVersion++
-                            if (isRunning) {
-                                onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+                            if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
+                                onToggleService(true, OperationMode.FULL_VPN, selectedStrategyName, proxyPort, secretHex, customArgs)
                             }
                         },
                         onYoutubeWsChanged = {
                             settingsVersion++
-                            if (isRunning) {
+                            if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
                                 onHotSwitchStrategy(selectedStrategyName, customArgs)
                             }
                         },
@@ -882,25 +988,37 @@ fun MainAppScreen(
                         onOpenBattery = { showBatteryDialog = true },
                         onOpenTelegramProxy = { showTelegramProxyDialog = true },
                         onCopyReport = { onCopyText(GoGoVpnService.getAllLogsText()) },
+                        onClearLogs = { GoGoVpnService.clearLogs() },
                         onAddQuickSettingsTile = onAddQuickSettingsTile,
                         onCheckUpdates = { showUpdateDialog = true }
                     )
                 }
 
-                TabSlot(3) {
-                    val logs by GoGoVpnService.logFlow.collectAsState()
-                    val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
-                    DiagnosticsTab(
-                        logs = logs,
-                        telemetry = diagTelemetry,
-                        isRunning = isRunning,
-                        uiProfile = layout,
-                        contentPadding = screenPadding,
-                        entryFocusRequester = diagnosticsFocusRequester,
-                        railFocusRequester = if (layout.isWide) railFocusRequester else null,
-                        onCopyReport = { onCopyText(GoGoVpnService.getAllLogsText()) },
-                        onClearLogs = { GoGoVpnService.clearLogs() }
-                    )
+                if (layout.isWide) {
+                    TabSlot(2) {
+                        val logs by GoGoVpnService.logFlow.collectAsState()
+                        val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
+                        DiagnosticsTab(
+                            logs = logs,
+                            telemetry = diagTelemetry,
+                            isRunning = isRunning,
+                            isTelegramOnly = isTgOnlyUi,
+                            uiProfile = layout,
+                            contentPadding = screenPadding,
+                            embedded = false,
+                            entryFocusRequester = monitorFocusRequester,
+                            railFocusRequester = railFocusRequester,
+                            onCopyReport = { onCopyText(GoGoVpnService.getAllLogsText()) },
+                            onClearLogs = { GoGoVpnService.clearLogs() }
+                        )
+                    }
+                    TabSlot(3) {
+                        SettingsTabContent()
+                    }
+                } else {
+                    TabSlot(2) {
+                        SettingsTabContent()
+                    }
                 }
             }
 
@@ -917,7 +1035,6 @@ fun MainAppScreen(
                         tabs = appTabs,
                         selectedIndex = activeScreenKey,
                         onSelect = { selectedTabIndex = it },
-                        hazeState = hazeState,
                         hasLogErrors = hasLogErrors,
                         modifier = Modifier
                             .widthIn(max = 440.dp)
@@ -939,12 +1056,13 @@ fun MainAppScreen(
                     tabs = appTabs,
                     selectedIndex = activeScreenKey,
                     onSelect = { selectedTabIndex = it },
-                    hazeState = hazeState,
                     isTv = layout.isTv,
                     hasLogErrors = hasLogErrors,
                     isRunning = isRunning,
                     isConnecting = isConnecting,
+                    isTelegramOnly = isTgOnlyUi,
                     appVersion = appVersion,
+                    errorTabIndex = 2,
                     railFocusRequester = railFocusRequester,
                     contentFocusRequester = activeContentFocusRequester
                 )
@@ -955,6 +1073,7 @@ fun MainAppScreen(
         if (showTelegramProxyDialog) {
             TelegramProxyDialog(
                 isServiceRunning = isRunning,
+                isTelegramOnlyMode = isTgOnlyUi,
                 mtprotoPort = proxyPort,
                 httpPort = settings.httpProxyPort,
                 socksPort = settings.socksProxyPort,
@@ -984,7 +1103,7 @@ fun MainAppScreen(
                 onDnsChanged = {
                     settingsVersion++
                     if (isRunning) {
-                        onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+                        onToggleService(true, activeServiceMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                     }
                 }
             )
@@ -997,8 +1116,8 @@ fun MainAppScreen(
                 onDismiss = { showSplitTunnelDialog = false },
                 onAppsUpdated = {
                     settingsVersion++
-                    if (isRunning) {
-                        onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+                    if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
+                        onToggleService(true, OperationMode.FULL_VPN, selectedStrategyName, proxyPort, secretHex, customArgs)
                     }
                 }
             )
@@ -1023,8 +1142,8 @@ fun MainAppScreen(
                 onDismiss = { showMtuDialog = false },
                 onMtuChanged = {
                     settingsVersion++
-                    if (isRunning) {
-                        onToggleService(true, selectedStrategyName, proxyPort, secretHex, customArgs)
+                    if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
+                        onToggleService(true, OperationMode.FULL_VPN, selectedStrategyName, proxyPort, secretHex, customArgs)
                     }
                 }
             )

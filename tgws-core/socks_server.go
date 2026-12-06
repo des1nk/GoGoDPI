@@ -139,6 +139,7 @@ func (s *DpiSocksServer) startControlServer() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"status":       "alive",
+			"mode":         "full_vpn",
 			"core_version": "2.0",
 			"strategy":     s.GetStrategy(),
 			"ytws":         s.GetYoutubeWSMode(),
@@ -151,8 +152,9 @@ func (s *DpiSocksServer) startControlServer() {
 		if s.hostCache != nil {
 			cached = s.hostCache.Len()
 		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		payload := map[string]interface{}{
 			"core_version":          "2.0",
+			"mode":                  "full_vpn",
 			"strategy":              s.GetStrategy(),
 			"ytws":                  s.GetYoutubeWSMode(),
 			"total_connections":     s.stats.TotalConnections.Load(),
@@ -168,7 +170,17 @@ func (s *DpiSocksServer) startControlServer() {
 			"cached_hosts":          cached,
 			"dead_ips_count":        s.deadIps.Len(),
 			"healthy_ips_count":     s.healthyIps.Len(),
-		})
+		}
+		if s.tgWsServer != nil {
+			tgSt := s.tgWsServer.StatsSnapshot()
+			payload["tg_active_conns"] = tgSt.ActiveConns
+			payload["tg_total_conns"] = tgSt.TotalConns
+			payload["tg_ws_direct"] = tgSt.WsDirectConns
+			payload["tg_cf_fallback"] = tgSt.CfFallbackConns
+			payload["tg_tcp_fallback"] = tgSt.TcpFallbackConns
+			payload["tg_pool_ready"] = tgSt.PoolReady
+		}
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 	mux.HandleFunc("/strategy", func(w http.ResponseWriter, r *http.Request) {
 		strat := r.URL.Query().Get("name")

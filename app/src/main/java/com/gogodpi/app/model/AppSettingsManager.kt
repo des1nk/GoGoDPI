@@ -30,6 +30,29 @@ data class BenchmarkTarget(
     val isEnabled: Boolean = true
 )
 
+enum class OperationMode(
+    val title: String,
+    val shortTitle: String,
+    val description: String
+) {
+    FULL_VPN(
+        title = "Полная защита (VPN)",
+        shortTitle = "VPN + DPI",
+        description = "Обход DPI для YouTube, Discord и всех приложений + прокси Telegram"
+    ),
+    TELEGRAM_ONLY(
+        title = "Только Telegram-прокси",
+        shortTitle = "Только Telegram",
+        description = "Локальный MTProto WebSocket-прокси без VPN-туннеля — работает вместе с другими VPN"
+    );
+
+    companion object {
+        fun fromName(raw: String?): OperationMode {
+            return entries.find { it.name.equals(raw, ignoreCase = true) } ?: FULL_VPN
+        }
+    }
+}
+
 enum class DnsMode(
     val title: String,
     val shortTitle: String,
@@ -120,6 +143,7 @@ class AppSettingsManager private constructor(private val context: Context) {
         private const val KEY_BACKUP_STRATEGY = "backup_strategy"
         private const val KEY_BYPASS_LAN = "bypass_lan_subnets"
         private const val KEY_YOUTUBE_WS = "youtube_ws_enabled"
+        private const val KEY_OPERATION_MODE = "operation_mode"
 
         @Volatile
         private var instance: AppSettingsManager? = null
@@ -206,6 +230,13 @@ class AppSettingsManager private constructor(private val context: Context) {
     var youtubeWsEnabled: Boolean
         get() = prefs.getBoolean(KEY_YOUTUBE_WS, true)
         set(value) = prefs.edit().putBoolean(KEY_YOUTUBE_WS, value).apply()
+
+    var operationMode: OperationMode
+        get() = OperationMode.fromName(prefs.getString(KEY_OPERATION_MODE, OperationMode.FULL_VPN.name))
+        set(value) = prefs.edit().putString(KEY_OPERATION_MODE, value.name).apply()
+
+    val isTelegramOnlyMode: Boolean
+        get() = operationMode == OperationMode.TELEGRAM_ONLY
 
     /**
      * Resolves both built-in [DpiStrategy] presets (including legacy IDs) and user-created

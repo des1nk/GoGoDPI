@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +62,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -124,6 +127,7 @@ fun StrategyTab(
     currentStratName: String,
     testResults: Map<DpiStrategy, StrategyTestResult>,
     bestStrategy: DpiStrategy?,
+    isTelegramOnlyRunning: Boolean = false,
     contentPadding: PaddingValues,
     entryFocusRequester: FocusRequester? = null,
     railFocusRequester: FocusRequester? = null,
@@ -132,7 +136,8 @@ fun StrategyTab(
     onCreateCustom: () -> Unit,
     onEditCustom: (UserCustomStrategy) -> Unit,
     onDeleteCustom: (String) -> Unit,
-    onSynthesizeSuccess: (CustomSynthesizedConfig) -> Unit
+    onSynthesizeSuccess: (CustomSynthesizedConfig) -> Unit,
+    onTelegramOnlyBlocked: () -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
     val testingKey by benchmarkManager.testingStrategyKey.collectAsState()
@@ -216,13 +221,19 @@ fun StrategyTab(
                         modifier = Modifier
                             .weight(1f)
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ObsidianFilters.forEachIndexed { idx, filter ->
-                            val chipLabel = if (filter == "Мои" && userConfigs.isNotEmpty()) "Мои · ${userConfigs.size}" else filter
+                            val chipLabel = when {
+                                filter == "Мои" && userConfigs.isNotEmpty() -> "Мои · ${userConfigs.size}"
+                                filter == "Маскировка" -> "Маски"
+                                else -> filter
+                            }
                             GlassChip(
                                 label = chipLabel,
                                 selected = selectedFilter == filter,
+                                horizontalPadding = 10.dp,
+                                fontSize = 12.sp,
                                 onClick = { selectedFilter = filter },
                                 modifier = if (idx == 0 && railFocusRequester != null) {
                                     Modifier.focusProperties { left = railFocusRequester }
@@ -230,7 +241,7 @@ fun StrategyTab(
                             )
                         }
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(10.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -243,9 +254,10 @@ fun StrategyTab(
                             height = 38.dp,
                             onClick = {
                                 if (busy) benchmarkManager.stopTesting()
+                                else if (isTelegramOnlyRunning) onTelegramOnlyBlocked()
                                 else coroutineScope.launch { benchmarkManager.runAutoTune() }
                             },
-                            modifier = Modifier.width(126.dp)
+                            modifier = Modifier.width(116.dp)
                         )
                         GlassButton(
                             text = if (isSynthesizing) "Стоп" else "Синтез",
@@ -256,11 +268,12 @@ fun StrategyTab(
                             height = 38.dp,
                             onClick = {
                                 if (busy) benchmarkManager.stopTesting()
+                                else if (isTelegramOnlyRunning) onTelegramOnlyBlocked()
                                 else coroutineScope.launch {
                                     benchmarkManager.runCustomSynthesizer()?.let(onSynthesizeSuccess)
                                 }
                             },
-                            modifier = Modifier.width(114.dp)
+                            modifier = Modifier.width(106.dp)
                         )
                         GlassIconButton(
                             icon = Icons.Default.FilterList,
@@ -286,6 +299,7 @@ fun StrategyTab(
                         height = 40.dp,
                         onClick = {
                             if (busy) benchmarkManager.stopTesting()
+                            else if (isTelegramOnlyRunning) onTelegramOnlyBlocked()
                             else coroutineScope.launch { benchmarkManager.runAutoTune() }
                         },
                         modifier = Modifier.weight(1f)
@@ -299,6 +313,7 @@ fun StrategyTab(
                         height = 40.dp,
                         onClick = {
                             if (busy) benchmarkManager.stopTesting()
+                            else if (isTelegramOnlyRunning) onTelegramOnlyBlocked()
                             else coroutineScope.launch {
                                 benchmarkManager.runCustomSynthesizer()?.let(onSynthesizeSuccess)
                             }
@@ -433,12 +448,16 @@ fun StrategyTab(
                                     onApplyStrategy(activeInspect.custom?.name ?: activeInspect.key, activeInspect.rawArgs)
                                 },
                                 onTest = {
-                                    val bi = activeInspect.builtIn
-                                    val cu = activeInspect.custom
-                                    if (bi != null) {
-                                        coroutineScope.launch { benchmarkManager.testSingle(bi) }
-                                    } else if (cu != null) {
-                                        coroutineScope.launch { benchmarkManager.testCustomArgs(cu.id, cu.name, cu.rawArgs) }
+                                    if (isTelegramOnlyRunning) {
+                                        onTelegramOnlyBlocked()
+                                    } else {
+                                        val bi = activeInspect.builtIn
+                                        val cu = activeInspect.custom
+                                        if (bi != null) {
+                                            coroutineScope.launch { benchmarkManager.testSingle(bi) }
+                                        } else if (cu != null) {
+                                            coroutineScope.launch { benchmarkManager.testCustomArgs(cu.id, cu.name, cu.rawArgs) }
+                                        }
                                     }
                                 },
                                 onEdit = activeInspect.custom?.let { c -> { onEditCustom(c) } },
@@ -501,6 +520,7 @@ fun StrategyTab(
     // Smartphone Bottom-Sheet Strategy Inspector
     val sheetItem = phoneSheetKey?.let { key -> displayedItems.find { it.key == key } }
     if (sheetItem != null) {
+        val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
         Dialog(
             onDismissRequest = { phoneSheetKey = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -518,18 +538,25 @@ fun StrategyTab(
                     testEnabled = !busy,
                     primaryActionFocus = null,
                     showClose = true,
+                    fillHeight = false,
+                    cardShape = Glass.DialogShape,
+                    cardTint = Glass.DialogFill,
                     onClose = { phoneSheetKey = null },
                     onApply = {
                         onApplyStrategy(sheetItem.custom?.name ?: sheetItem.key, sheetItem.rawArgs)
                         phoneSheetKey = null
                     },
                     onTest = {
-                        val bi = sheetItem.builtIn
-                        val cu = sheetItem.custom
-                        if (bi != null) {
-                            coroutineScope.launch { benchmarkManager.testSingle(bi) }
-                        } else if (cu != null) {
-                            coroutineScope.launch { benchmarkManager.testCustomArgs(cu.id, cu.name, cu.rawArgs) }
+                        if (isTelegramOnlyRunning) {
+                            onTelegramOnlyBlocked()
+                        } else {
+                            val bi = sheetItem.builtIn
+                            val cu = sheetItem.custom
+                            if (bi != null) {
+                                coroutineScope.launch { benchmarkManager.testSingle(bi) }
+                            } else if (cu != null) {
+                                coroutineScope.launch { benchmarkManager.testCustomArgs(cu.id, cu.name, cu.rawArgs) }
+                            }
                         }
                     },
                     onEdit = sheetItem.custom?.let { c ->
@@ -546,7 +573,7 @@ fun StrategyTab(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .liquidGlass(Glass.DialogShape, tint = Glass.DialogFill, intensity = 1.15f)
+                        .heightIn(max = maxSheetHeight)
                 )
             }
         }
@@ -660,6 +687,9 @@ private fun StrategyInspectorPane(
     testEnabled: Boolean,
     primaryActionFocus: FocusRequester?,
     showClose: Boolean = false,
+    fillHeight: Boolean = true,
+    cardShape: Shape = Glass.CardShape,
+    cardTint: Color = Color.Unspecified,
     onClose: () -> Unit = {},
     onApply: () -> Unit,
     onTest: () -> Unit,
@@ -671,12 +701,13 @@ private fun StrategyInspectorPane(
 
     GlassCard(
         modifier = modifier,
-        shape = Glass.CardShape,
-        contentPadding = PaddingValues(20.dp)
+        shape = cardShape,
+        tint = cardTint,
+        contentPadding = PaddingValues(if (fillHeight) 20.dp else 18.dp)
     ) {
         Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.SpaceBetween
+            modifier = if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+            verticalArrangement = if (fillHeight) Arrangement.SpaceBetween else Arrangement.Top
         ) {
             Column(
                 modifier = Modifier
@@ -744,9 +775,10 @@ private fun StrategyInspectorPane(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Glass.Cyan.copy(alpha = 0.12f))
                                     .border(0.8.dp, Glass.Cyan.copy(alpha = 0.28f), RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(tag, color = Glass.Cyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text(tag, color = Glass.Cyan, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, style = Glass.CompactTextStyle)
                             }
                         }
                     }
@@ -813,6 +845,7 @@ private fun StrategyInspectorPane(
                             color = Glass.Tertiary,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
+                            lineHeight = 16.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )

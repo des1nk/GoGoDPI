@@ -23,6 +23,7 @@ import com.gogodpi.app.daemon.NativeProcessManager
 import com.gogodpi.app.model.AppSettingsManager
 import com.gogodpi.app.model.DpiStrategy
 import com.gogodpi.app.model.NetworkRoutePlanner
+import com.gogodpi.app.model.OperationMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +33,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
@@ -62,10 +62,17 @@ class GoGoVpnService : VpnService() {
         const val EXTRA_PORT = "EXTRA_PORT"
         const val EXTRA_SECRET = "EXTRA_SECRET"
         const val EXTRA_CUSTOM_ARGS = "EXTRA_CUSTOM_ARGS"
+        const val EXTRA_MODE = "EXTRA_MODE"
 
-        fun buildStartIntent(context: Context, settings: AppSettingsManager): Intent {
+        fun buildStartIntent(
+            context: Context,
+            settings: AppSettingsManager,
+            modeOverride: OperationMode? = null
+        ): Intent {
+            val targetMode = modeOverride ?: settings.operationMode
             return Intent(context, GoGoVpnService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_MODE, targetMode.name)
                 putExtra(EXTRA_STRATEGY, settings.selectedStrategyName)
                 putExtra(EXTRA_PORT, settings.proxyPort)
                 putExtra(EXTRA_SECRET, settings.secretHex)
@@ -79,6 +86,9 @@ class GoGoVpnService : VpnService() {
         private val _serviceRunning = MutableStateFlow(false)
         val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
 
+        private val _activeMode = MutableStateFlow(OperationMode.FULL_VPN)
+        val activeMode: StateFlow<OperationMode> = _activeMode.asStateFlow()
+
         private val _serviceStatus = MutableStateFlow("Disconnected")
         val serviceStatus: StateFlow<String> = _serviceStatus.asStateFlow()
 
@@ -87,6 +97,9 @@ class GoGoVpnService : VpnService() {
 
         private val _logFlow = MutableStateFlow<List<String>>(emptyList())
         val logFlow: StateFlow<List<String>> = _logFlow.asStateFlow()
+
+        private val logLock = Any()
+        private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
 
         private val _hasLogErrors = MutableStateFlow(false)
         val hasLogErrors: StateFlow<Boolean> = _hasLogErrors.asStateFlow()
@@ -106,33 +119,33 @@ class GoGoVpnService : VpnService() {
             ) {
                 _hasLogErrors.value = true
             }
-            _logFlow.update { existing ->
-                val next = ArrayList<String>((existing.size + 1).coerceAtMost(MAX_LOG_LINES))
-                val dropCount = (existing.size + 1 - MAX_LOG_LINES).coerceAtLeast(0)
-                if (dropCount > 0) {
-                    next.addAll(existing.subList(dropCount, existing.size))
-                } else {
-                    next.addAll(existing)
+            val snapshot = synchronized(logLock) {
+                if (logBuffer.size >= MAX_LOG_LINES) {
+                    logBuffer.removeFirst()
                 }
-                next.add(formatted)
-                next
+                logBuffer.addLast(formatted)
+                ArrayList(logBuffer)
             }
+            _logFlow.value = snapshot
         }
 
         fun clearLogs() {
+            synchronized(logLock) {
+                logBuffer.clear()
+            }
             _logFlow.value = emptyList()
             _hasLogErrors.value = false
         }
 
         fun trimLogs(maxLines: Int = 80) {
             val cap = maxLines.coerceAtLeast(10)
-            _logFlow.update { existing ->
-                if (existing.size <= cap) {
-                    existing
-                } else {
-                    ArrayList(existing.subList(existing.size - cap, existing.size))
+            val snapshot = synchronized(logLock) {
+                while (logBuffer.size > cap) {
+                    logBuffer.removeFirst()
                 }
+                ArrayList(logBuffer)
             }
+            _logFlow.value = snapshot
         }
 
         fun getAllLogsText(): String {
@@ -144,7 +157,7 @@ class GoGoVpnService : VpnService() {
                 Build.HARDWARE.contains("ranchu") ||
                 Build.PRODUCT.contains("sdk")
 
-            val lines = _logFlow.value
+            val lines = synchronized(logLock) { ArrayList(logBuffer) }
             return buildString {
                 appendLine("==================================================")
                 appendLine("           GOGODPI UNIVERSAL DIAGNOSTIC LOG       ")
@@ -154,6 +167,7 @@ class GoGoVpnService : VpnService() {
                 appendLine("Android OS: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
                 appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
                 appendLine("Is Emulator: $isEmulator")
+                appendLine("Operation Mode: ${_activeMode.value.name}")
                 appendLine("VPN Status: ${_serviceStatus.value}")
                 appendLine("Active Strategy: $activeStrategyName")
                 if (activeCustomArgs.isNotBlank()) {
@@ -200,6 +214,10 @@ class GoGoVpnService : VpnService() {
 
             ACTION_HOT_SWITCH -> {
                 if (_serviceRunning.value) {
+                    if (_activeMode.value == OperationMode.TELEGRAM_ONLY) {
+                        addLog("[TG-PROXY] Смена DPI-стратегии пропущена (активен режим без VPN)")
+                        return START_STICKY
+                    }
                     val strategyName = intent.getStringExtra(EXTRA_STRATEGY) ?: settings.selectedStrategyName
                     val customArgs = intent.getStringExtra(EXTRA_CUSTOM_ARGS) ?: settings.customArgs
                     val (displayTitle, argsToUse) = settings.resolveStrategy(strategyName, customArgs)
@@ -217,7 +235,7 @@ class GoGoVpnService : VpnService() {
                             addLog("[VPN] Перезапуск демона для применения стратегии: $displayTitle")
                             stopVpnInternal()
                             delay(200)
-                            startVpn(strategyName, settings.proxyPort, settings.secretHex, argsToUse)
+                            startServiceInMode(OperationMode.FULL_VPN, strategyName, settings.proxyPort, settings.secretHex, argsToUse)
                         }
                     }
                 }
@@ -226,26 +244,34 @@ class GoGoVpnService : VpnService() {
 
             ACTION_REFRESH_WATCHDOG -> {
                 if (_serviceRunning.value) {
-                    startWatchdog(settings)
+                    if (_activeMode.value == OperationMode.TELEGRAM_ONLY) {
+                        startTelegramOnlyWatchdog(settings.proxyPort, settings.secretHex)
+                    } else {
+                        startWatchdog(settings)
+                    }
                 }
                 return START_STICKY
             }
 
             ACTION_START -> {
+                val requestedMode = OperationMode.fromName(
+                    intent.getStringExtra(EXTRA_MODE) ?: settings.operationMode.name
+                )
                 val strategyName = intent.getStringExtra(EXTRA_STRATEGY) ?: settings.selectedStrategyName
                 val port = intent.getIntExtra(EXTRA_PORT, settings.proxyPort)
                 val secret = intent.getStringExtra(EXTRA_SECRET) ?: settings.secretHex
                 val customArgs = intent.getStringExtra(EXTRA_CUSTOM_ARGS) ?: settings.customArgs
 
                 if (_serviceRunning.value) {
-                    addLog("[VPN] Обновление параметров туннеля ($strategyName)...")
+                    val switchLabel = if (requestedMode == OperationMode.TELEGRAM_ONLY) "Только Telegram" else strategyName
+                    addLog("[SERVICE] Обновление параметров службы ($switchLabel)...")
                     scope.launch {
                         stopVpnInternal()
                         delay(250)
-                        startVpn(strategyName, port, secret, customArgs)
+                        startServiceInMode(requestedMode, strategyName, port, secret, customArgs)
                     }
                 } else {
-                    startVpn(strategyName, port, secret, customArgs)
+                    startServiceInMode(requestedMode, strategyName, port, secret, customArgs)
                 }
             }
         }
@@ -276,6 +302,92 @@ class GoGoVpnService : VpnService() {
             Log.w(TAG, "Cannot inspect active LinkProperties: ${e.message}")
         }
         return subnets.distinct()
+    }
+
+    private fun startServiceInMode(
+        mode: OperationMode,
+        strategyName: String,
+        port: Int,
+        secret: String,
+        customArgs: String
+    ) {
+        _activeMode.value = mode
+        if (mode == OperationMode.TELEGRAM_ONLY) {
+            startTelegramOnlyProxy(port, secret)
+        } else {
+            startVpn(strategyName, port, secret, customArgs)
+        }
+    }
+
+    private fun startTelegramOnlyProxy(port: Int, secret: String) {
+        currentActiveStrategy = "TELEGRAM_ONLY"
+        activeStrategyName = "TELEGRAM_ONLY"
+        activeCustomArgs = ""
+
+        val notification = buildNotification(getString(R.string.status_connecting))
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        _serviceRunning.value = true
+        _serviceStatus.value = getString(R.string.status_connecting)
+        GoGoQuickSettingsTileService.requestTileUpdate(applicationContext)
+        addLog("[TG-PROXY] Запуск автономного MTProto WebSocket-прокси (порт $port, без VPN)...")
+
+        vpnJob = scope.launch {
+            try {
+                teardownJob?.join()
+                teardownJob = null
+
+                // Ensure no leftover TUN descriptor or network callback stays open if switching from Full VPN.
+                unregisterNetworkListener()
+                synchronized(this@GoGoVpnService) {
+                    try {
+                        vpnInterface?.close()
+                    } catch (ignored: Exception) {
+                    } finally {
+                        vpnInterface = null
+                    }
+                }
+
+                val dnsMode = settings.dnsMode
+                val execPath = processManager.getExecutablePath()
+                val proxyStarted = processManager.start(
+                    executablePath = execPath,
+                    port = port,
+                    secret = secret,
+                    dnsIp = dnsMode.primaryIp,
+                    tgOnly = true,
+                    onLog = { line -> addLog("[DAEMON] $line") }
+                )
+
+                if (!proxyStarted) {
+                    addLog("[TG-PROXY] Ошибка запуска MTProto-демона на порту $port")
+                    stopVpn()
+                    return@launch
+                }
+
+                if (_connectedSinceMs.value == null) {
+                    _connectedSinceMs.value = System.currentTimeMillis()
+                }
+                _serviceStatus.value = getString(R.string.status_tg_connected)
+                updateNotification("127.0.0.1:$port · без VPN")
+                GoGoQuickSettingsTileService.requestTileUpdate(applicationContext)
+                addLog("[TG-PROXY] MTProto WebSocket-прокси активен на 127.0.0.1:$port (без VPN-туннеля)")
+
+                startTelegramOnlyWatchdog(port, secret)
+            } catch (e: Exception) {
+                Log.e(TAG, "Telegram-only proxy startup error: ${e.message}", e)
+                addLog("[TG-PROXY] Ошибка запуска: ${e.message}")
+                stopVpn()
+            }
+        }
     }
 
     private fun startVpn(
@@ -506,7 +618,8 @@ class GoGoVpnService : VpnService() {
         vpnJob = null
 
         unregisterNetworkListener()
-        processManager.stop(settings.proxyPort, settings.socksProxyPort, settings.httpProxyPort)
+        val isTgOnly = _activeMode.value == OperationMode.TELEGRAM_ONLY
+        processManager.stop(settings.proxyPort, settings.socksProxyPort, settings.httpProxyPort, tgOnly = isTgOnly)
 
         synchronized(this) {
             try {
@@ -520,13 +633,17 @@ class GoGoVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        val wasTgOnly = _activeMode.value == OperationMode.TELEGRAM_ONLY
         _serviceRunning.value = false
         _connectedSinceMs.value = null
         _serviceStatus.value = getString(R.string.status_disconnected)
         activeStrategyName = "None (Disconnected)"
         activeCustomArgs = ""
         GoGoQuickSettingsTileService.requestTileUpdate(applicationContext)
-        addLog("[VPN] Остановка сервиса и освобождение сокетов...")
+        addLog(
+            if (wasTgOnly) "[TG-PROXY] Остановка Telegram-прокси и освобождение порта..."
+            else "[VPN] Остановка сервиса и освобождение сокетов..."
+        )
 
         unregisterNetworkListener()
         watchdogJob?.cancel()
@@ -535,7 +652,7 @@ class GoGoVpnService : VpnService() {
         vpnJob = null
 
         teardownJob = scope.launch {
-            processManager.stop(settings.proxyPort, settings.socksProxyPort, settings.httpProxyPort)
+            processManager.stop(settings.proxyPort, settings.socksProxyPort, settings.httpProxyPort, tgOnly = wasTgOnly)
 
             synchronized(this@GoGoVpnService) {
                 try {
@@ -556,14 +673,49 @@ class GoGoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        if (_serviceRunning.value) {
-            stopVpn()
+        val wasTgOnly = _activeMode.value == OperationMode.TELEGRAM_ONLY
+        val wasRunning = _serviceRunning.value
+        _serviceRunning.value = false
+        _connectedSinceMs.value = null
+        _serviceStatus.value = getString(R.string.status_disconnected)
+        activeStrategyName = "None (Disconnected)"
+        activeCustomArgs = ""
+
+        watchdogJob?.cancel()
+        watchdogJob = null
+        vpnJob?.cancel()
+        vpnJob = null
+        teardownJob?.cancel()
+        teardownJob = null
+
+        unregisterNetworkListener()
+        synchronized(this) {
+            try {
+                vpnInterface?.close()
+            } catch (ignored: Exception) {
+            } finally {
+                vpnInterface = null
+            }
         }
+        if (wasRunning || processManager.isRunning()) {
+            processManager.stopSync(
+                port = settings.proxyPort,
+                socksPort = settings.socksProxyPort,
+                httpPort = settings.httpProxyPort,
+                tgOnly = wasTgOnly
+            )
+            addLog("[VPN] Сервис остановлен при уничтожении. Все порты освобождены.")
+        }
+        GoGoQuickSettingsTileService.requestTileUpdate(applicationContext)
         scope.cancel()
         super.onDestroy()
     }
 
     override fun onRevoke() {
+        if (_activeMode.value == OperationMode.TELEGRAM_ONLY && vpnInterface == null) {
+            addLog("[TG-PROXY] Системное событие onRevoke проигнорировано (режим без VPN)")
+            return
+        }
         addLog("[VPN] Разрешение VPN отозвано системой")
         stopVpn()
         super.onRevoke()
@@ -610,14 +762,45 @@ class GoGoVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val notifTitle = if (_activeMode.value == OperationMode.TELEGRAM_ONLY) {
+            "GoGoDPI · Telegram-прокси"
+        } else {
+            getString(R.string.app_name)
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(notifTitle)
             .setContentText(status)
             .setSmallIcon(R.drawable.ic_stat_shield)
             .setContentIntent(pendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Остановить", stopPending)
             .setOngoing(true)
             .build()
+    }
+
+    private fun startTelegramOnlyWatchdog(port: Int, secret: String) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (isActive && _serviceRunning.value && _activeMode.value == OperationMode.TELEGRAM_ONLY) {
+                delay(30_000L)
+                if (!_serviceRunning.value || _activeMode.value != OperationMode.TELEGRAM_ONLY) break
+                val alive = processManager.isRunning() && processManager.isSocketListening("127.0.0.1", port)
+                if (!alive) {
+                    addLog("[TG-PROXY] Демон MTProto не отвечает — автоматический перезапуск...")
+                    val restarted = processManager.start(
+                        executablePath = processManager.getExecutablePath(),
+                        port = port,
+                        secret = secret,
+                        dnsIp = settings.dnsMode.primaryIp,
+                        tgOnly = true,
+                        onLog = { line -> addLog("[DAEMON] $line") }
+                    )
+                    if (restarted) {
+                        addLog("[TG-PROXY] MTProto-прокси восстановлен на 127.0.0.1:$port")
+                    }
+                }
+            }
+        }
     }
 
     private fun startWatchdog(settings: AppSettingsManager) {

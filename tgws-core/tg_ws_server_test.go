@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -219,4 +221,82 @@ func TestTgWsServerHandshake(t *testing.T) {
 	// Also test negative media DCs (-2, -4) used by Telegram Android for photo/video downloads
 	runLiveMtprotoReqPqTest(t, addr, secretHex, -2, ProtoTagPaddedIntermediate)
 	runLiveMtprotoReqPqTest(t, addr, secretHex, -4, ProtoTagPaddedIntermediate)
+}
+
+func TestTgWsServerStatsAndTgOnlyControl(t *testing.T) {
+	// Pick free ephemeral ports for TG-WS and control server
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to allocate port: %v", err)
+	}
+	tgPort := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+
+	lCtrl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to allocate control port: %v", err)
+	}
+	ctrlAddr := lCtrl.Addr().String()
+	_ = lCtrl.Close()
+
+	srv := NewTgWsServer(tgPort, DefaultTgWsSecretHex)
+	if err := srv.StartAddr(fmt.Sprintf("127.0.0.1:%d", tgPort)); err != nil {
+		t.Fatalf("Failed to start TgWsServer: %v", err)
+	}
+	defer srv.Stop()
+
+	ctrlSrv := startTgOnlyControlServer(ctrlAddr, srv, tgPort)
+	if ctrlSrv == nil {
+		t.Fatalf("Expected startTgOnlyControlServer to bind %s", ctrlAddr)
+	}
+	defer func() { _ = ctrlSrv.Close() }()
+
+	// Verify /ping
+	respPing, err := http.Get("http://" + ctrlAddr + "/ping")
+	if err != nil {
+		t.Fatalf("GET /ping failed: %v", err)
+	}
+	defer respPing.Body.Close()
+	if respPing.StatusCode != 200 {
+		t.Fatalf("Expected 200 from /ping, got %d", respPing.StatusCode)
+	}
+	var pingMap map[string]interface{}
+	if err := json.NewDecoder(respPing.Body).Decode(&pingMap); err != nil {
+		t.Fatalf("Decode /ping JSON: %v", err)
+	}
+	if pingMap["status"] != "alive" || pingMap["mode"] != "tg_only" {
+		t.Fatalf("Unexpected /ping payload: %#v", pingMap)
+	}
+
+	// Verify /stats
+	respStats, err := http.Get("http://" + ctrlAddr + "/stats")
+	if err != nil {
+		t.Fatalf("GET /stats failed: %v", err)
+	}
+	defer respStats.Body.Close()
+	if respStats.StatusCode != 200 {
+		t.Fatalf("Expected 200 from /stats, got %d", respStats.StatusCode)
+	}
+	var statsMap map[string]interface{}
+	if err := json.NewDecoder(respStats.Body).Decode(&statsMap); err != nil {
+		t.Fatalf("Decode /stats JSON: %v", err)
+	}
+	if statsMap["mode"] != "tg_only" {
+		t.Fatalf("Expected mode=tg_only in /stats, got %#v", statsMap["mode"])
+	}
+	for _, key := range []string{"tg_active_conns", "tg_total_conns", "tg_ws_direct", "tg_cf_fallback", "tg_tcp_fallback", "tg_pool_ready"} {
+		if _, ok := statsMap[key]; !ok {
+			t.Fatalf("Missing %q in /stats response", key)
+		}
+	}
+
+	// Verify /dns
+	respDns, err := http.Get("http://" + ctrlAddr + "/dns?ip=1.1.1.1")
+	if err != nil {
+		t.Fatalf("GET /dns failed: %v", err)
+	}
+	defer respDns.Body.Close()
+	if respDns.StatusCode != 200 {
+		t.Fatalf("Expected 200 from /dns, got %d", respDns.StatusCode)
+	}
 }

@@ -8,6 +8,7 @@ import com.gogodpi.app.daemon.NativeProcessManager
 import com.gogodpi.app.model.AppSettingsManager
 import com.gogodpi.app.model.DnsMode
 import com.gogodpi.app.model.DpiStrategy
+import com.gogodpi.app.model.OperationMode
 import com.gogodpi.app.service.GoGoVpnService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -578,11 +579,23 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
         }
     }
 
+    fun isBlockedByTelegramOnlyMode(): Boolean {
+        return GoGoVpnService.serviceRunning.value &&
+            GoGoVpnService.activeMode.value == OperationMode.TELEGRAM_ONLY
+    }
+
+    private fun notifyTelegramOnlyBlocked(): Boolean {
+        if (!isBlockedByTelegramOnlyMode()) return false
+        logBenchmark("[Бенчмарк] Недоступно при активном режиме «Только Telegram». Остановите прокси или переключитесь на «VPN + DPI».")
+        return true
+    }
+
     suspend fun runFullSmartOptimization(
         context: Context,
         onProgressUpdate: (phase: String, progress: Float) -> Unit = { _, _ -> }
     ): SmartOptimizationResult? = withContext(Dispatchers.IO) {
         if (_isTesting.value || _isSynthesizing.value) return@withContext null
+        if (notifyTelegramOnlyBlocked()) return@withContext null
         _isTesting.value = true
         _progress.value = 0f
         val settings = AppSettingsManager.getInstance(context)
@@ -748,6 +761,7 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
         onBestFound: (DpiStrategy) -> Unit = {}
     ): DpiStrategy? = withContext(Dispatchers.IO) {
         if (_isTesting.value || _isSynthesizing.value) return@withContext null
+        if (notifyTelegramOnlyBlocked()) return@withContext null
         _isTesting.value = true
         _progress.value = 0f
         val currentMap = _testResults.value.toMutableMap()
@@ -810,6 +824,7 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
         onConfigSynthesized: (CustomSynthesizedConfig) -> Unit = {}
     ): CustomSynthesizedConfig? = withContext(Dispatchers.IO) {
         if (_isTesting.value || _isSynthesizing.value) return@withContext null
+        if (notifyTelegramOnlyBlocked()) return@withContext null
         _isSynthesizing.value = true
         _progress.value = 0f
 
@@ -1010,6 +1025,18 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
     }
 
     suspend fun testSingle(strategy: DpiStrategy): StrategyTestResult = withContext(Dispatchers.IO) {
+        if (notifyTelegramOnlyBlocked()) {
+            return@withContext StrategyTestResult(
+                strategy = strategy,
+                isWorking = false,
+                latencyMs = 9999L,
+                youtubeOk = false,
+                telegramOk = false,
+                discordOk = false,
+                probes = emptyList(),
+                details = "Доступно в режиме VPN + DPI"
+            )
+        }
         val wasTesting = _isTesting.value
         _isTesting.value = true
         _testingStrategyKey.value = strategy.name
@@ -1040,6 +1067,19 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
     }
 
     suspend fun testCustomArgs(key: String, displayName: String, rawArgs: String): StrategyTestResult = withContext(Dispatchers.IO) {
+        if (notifyTelegramOnlyBlocked()) {
+            return@withContext StrategyTestResult(
+                strategy = DpiStrategy.CUSTOM,
+                customArgs = rawArgs,
+                isWorking = false,
+                latencyMs = 9999L,
+                youtubeOk = false,
+                telegramOk = false,
+                discordOk = false,
+                probes = emptyList(),
+                details = "Доступно в режиме VPN + DPI"
+            )
+        }
         val wasTesting = _isTesting.value
         _isTesting.value = true
         _testingStrategyKey.value = key

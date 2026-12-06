@@ -11,8 +11,8 @@ android {
         applicationId = "com.gogodpi.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "2.4.6"
+        versionCode = 15
+        versionName = "2.4.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -121,9 +121,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
-
-    // Liquid Glass: real-time backdrop blur (RenderEffect on API 31+, translucent scrim fallback below)
-    implementation("dev.chrisbanes.haze:haze:0.7.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.11.1")

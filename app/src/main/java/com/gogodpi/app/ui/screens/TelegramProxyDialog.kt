@@ -86,6 +86,7 @@ enum class ProxyType {
 @Composable
 fun TelegramProxyDialog(
     isServiceRunning: Boolean,
+    isTelegramOnlyMode: Boolean = false,
     mtprotoPort: Int = 1443,
     httpPort: Int = 8080,
     socksPort: Int = 1080,
@@ -151,16 +152,27 @@ fun TelegramProxyDialog(
                             )
                             Spacer(Modifier.width(8.dp))
                             GlassBadge(
-                                text = if (isServiceRunning) "Активен" else "Выкл",
-                                color = if (isServiceRunning) Glass.Green else Glass.Orange
+                                text = when {
+                                    isServiceRunning && isTelegramOnlyMode -> "Без VPN"
+                                    isServiceRunning -> "Активен"
+                                    else -> "Выкл"
+                                },
+                                color = when {
+                                    isServiceRunning && isTelegramOnlyMode -> Glass.Telegram
+                                    isServiceRunning -> Glass.Green
+                                    else -> Glass.Orange
+                                }
                             )
                         }
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "Локальный MTProto / WebSocket · ускорение медиа и звонков",
+                            text = "Локальный MTProto / WebSocket прокси",
                             color = Glass.Secondary,
                             fontSize = 12.sp,
+                            lineHeight = 15.sp,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            style = Glass.CompactTextStyle
                         )
                     }
                 }
@@ -229,6 +241,21 @@ fun TelegramProxyDialog(
                                 ProxyParamRow(label = "Секрет", value = shortSecret, monospace = true)
                             } else {
                                 ProxyParamRow(label = "Авторизация", value = "Не требуется")
+                            }
+                        }
+                        if (isTelegramOnlyMode && activeType != ProxyType.MTPROTO) {
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                tint = Glass.Orange.copy(alpha = 0.12f),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Text(
+                                    text = "В режиме «Только Telegram» запущен только MTProto WebSocket (127.0.0.1:$mtprotoPort). HTTP и SOCKS5 доступны в режиме «VPN + DPI».",
+                                    color = Glass.Orange,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
                             }
                         }
                     }

@@ -171,18 +171,23 @@ private fun GlassModalSheet(
                             text = title,
                             color = Glass.Label,
                             fontSize = 18.sp,
+                            lineHeight = 22.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = (-0.4).sp,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            style = Glass.CompactTextStyle
                         )
                         if (subtitle != null) {
+                            Spacer(Modifier.height(2.dp))
                             Text(
                                 text = subtitle,
                                 color = Glass.Secondary,
                                 fontSize = 12.sp,
+                                lineHeight = 16.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                style = Glass.CompactTextStyle
                             )
                         }
                     }
@@ -542,7 +547,7 @@ fun DnsSelectionDialog(
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 val cleanTitle = remember(mode.title) {
-                                    mode.title.replace(Regex("\\s*\\(\\d+\\.\\d+\\.\\d+\\.\\d+\\)"), "").trim()
+                                    mode.title.replace(Regex("\\s*\\([^)]*\\)"), "").trim()
                                 }
                                 Text(
                                     text = cleanTitle,
@@ -558,7 +563,7 @@ fun DnsSelectionDialog(
                                     GlassBadge(mode.primaryIp, Glass.Cyan)
                                 }
                             }
-                            Spacer(Modifier.height(2.dp))
+                            Spacer(Modifier.height(3.dp))
                             Text(
                                 text = mode.description,
                                 color = Glass.Secondary,
@@ -592,23 +597,29 @@ fun SplitTunnelingDialog(
     val modeLabels = remember { listOf("Все", "Только", "Кроме") }
     val selectedModeIndex = modes.indexOf(mode).coerceAtLeast(0)
 
-    val packageManager = context.packageManager
-    val allInstalledApps = remember {
-        packageManager.getInstalledApplications(0)
-            .filter { appInfo ->
-                appInfo.packageName != context.packageName &&
-                    ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
-                        packageManager.getLaunchIntentForPackage(appInfo.packageName) != null)
-            }
-            .map { appInfo ->
-                val label = try {
-                    packageManager.getApplicationLabel(appInfo).toString()
-                } catch (e: Exception) {
-                    appInfo.packageName
+    var allInstalledApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var isLoadingApps by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        allInstalledApps = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val pm = context.packageManager
+            pm.getInstalledApplications(0)
+                .filter { appInfo ->
+                    appInfo.packageName != context.packageName &&
+                        ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                            pm.getLaunchIntentForPackage(appInfo.packageName) != null)
                 }
-                Pair(label, appInfo.packageName)
-            }
-            .sortedBy { it.first.lowercase() }
+                .map { appInfo ->
+                    val label = try {
+                        pm.getApplicationLabel(appInfo).toString()
+                    } catch (_: Exception) {
+                        appInfo.packageName
+                    }
+                    Pair(label, appInfo.packageName)
+                }
+                .sortedBy { it.first.lowercase() }
+        }
+        isLoadingApps = false
     }
 
     val filteredApps = remember(searchQuery, allInstalledApps) {
@@ -685,7 +696,27 @@ fun SplitTunnelingDialog(
                 )
                 Spacer(Modifier.height(8.dp))
 
-                if (filteredApps.isEmpty()) {
+                if (isLoadingApps) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = Glass.Orange,
+                            strokeWidth = 2.6.dp,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = "Загрузка списка приложений…",
+                            color = Glass.Secondary,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else if (filteredApps.isEmpty()) {
                     Text(
                         text = "Приложения по запросу «$searchQuery» не найдены",
                         color = Glass.Secondary,
@@ -925,7 +956,8 @@ fun MtuSelectionDialog(
                                     GlassBadge("Оптимально", Glass.Green)
                                 }
                             }
-                            Text(desc, color = Glass.Secondary, fontSize = 12.sp)
+                            Spacer(Modifier.height(3.dp))
+                            Text(desc, color = Glass.Secondary, fontSize = 12.sp, lineHeight = 16.sp)
                         }
                     }
                 }
@@ -1216,7 +1248,7 @@ fun SmartOptimizationProgressDialog(
 
     GlassModalSheet(
         title = "Умный автоподбор",
-        subtitle = "Анализ DNS, MTU, YouTube GGC, превью и Discord",
+        subtitle = "Поиск лучших DNS, MTU и обхода DPI",
         icon = Icons.Default.AutoAwesome,
         iconColor = Glass.Indigo,
         showCloseButton = false,
@@ -1328,21 +1360,24 @@ fun SmartOptimizationProgressDialog(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = "${(smoothProgress * 100).toInt()}%",
-                        style = TextStyle(
+                        style = Glass.CompactTextStyle.copy(
                             color = Glass.Label,
                             fontSize = 27.sp,
+                            lineHeight = 30.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = (-0.6).sp,
                             fontFeatureSettings = "tnum"
                         )
                     )
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = "ЭТАП ${activeStage + 1}/4",
                         color = stageAccent,
                         fontSize = 10.sp,
+                        lineHeight = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.6.sp
+                        letterSpacing = 0.6.sp,
+                        style = Glass.CompactTextStyle
                     )
                 }
             }
@@ -1611,7 +1646,7 @@ fun CreateCustomStrategyDialog(
 
     GlassModalSheet(
         title = "Новая стратегия",
-        subtitle = "Собственные флаги десинхронизации DPI-ядра",
+        subtitle = "Свои параметры обхода DPI-ядра",
         icon = Icons.Default.Add,
         iconColor = Glass.Cyan,
         onDismiss = onDismiss,
@@ -1794,7 +1829,7 @@ fun AppUpdateDialog(
         is UpdateDialogState.UpToDate -> Triple(Icons.Default.Check, Glass.Green, "Текущая версия v${s.currentVersion}")
         is UpdateDialogState.Available -> Triple(Icons.Default.CloudDownload, Glass.Green, "Найдена новая версия на GitHub")
         is UpdateDialogState.Downloading -> Triple(Icons.Default.CloudDownload, Glass.Cyan, "Загрузка ${s.release.apkName}")
-        is UpdateDialogState.NeedInstallPermission -> Triple(Icons.Default.SystemUpdate, Glass.Orange, "Требуется разрешение на установку")
+        is UpdateDialogState.NeedInstallPermission -> Triple(Icons.Default.SystemUpdate, Glass.Orange, "Нужно разрешение на установку")
         is UpdateDialogState.ReadyToInstall -> Triple(Icons.Default.SystemUpdate, Glass.Green, "Файл готов к установке")
         is UpdateDialogState.Error -> Triple(Icons.Default.Close, Glass.Red, "Проверка обновлений")
     }
@@ -1837,7 +1872,7 @@ fun AppUpdateDialog(
                             modifier = Modifier.weight(1f)
                         )
                         GlassButton(
-                            text = "Установить обновление",
+                            text = "Обновить",
                             accent = Glass.Green,
                             onClick = { startDownloadAndInstall(s.release) },
                             modifier = Modifier.weight(1.45f)
@@ -1860,7 +1895,7 @@ fun AppUpdateDialog(
                 is UpdateDialogState.NeedInstallPermission -> {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         GlassButton(
-                            text = "Разрешить установку",
+                            text = "Разрешить",
                             style = GlassButtonStyle.Plain,
                             accent = Glass.Orange,
                             onClick = { AppUpdateManager.openInstallPermissionSettings(context) },
@@ -1891,7 +1926,7 @@ fun AppUpdateDialog(
                             modifier = Modifier.weight(1f)
                         )
                         GlassButton(
-                            text = "Открыть установщик",
+                            text = "Установить",
                             accent = Glass.Green,
                             onClick = { AppUpdateManager.launchApkInstaller(context, s.apkFile) },
                             modifier = Modifier.weight(1.35f)

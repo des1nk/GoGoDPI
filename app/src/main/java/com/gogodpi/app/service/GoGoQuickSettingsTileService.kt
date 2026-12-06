@@ -14,6 +14,7 @@ import android.util.Log
 import com.gogodpi.app.MainActivity
 import com.gogodpi.app.R
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.OperationMode
 
 /**
  * Android Quick Settings Tile (шторка Android) for instant 1-tap GoGoDPI VPN toggle.
@@ -60,21 +61,45 @@ class GoGoQuickSettingsTileService : TileService() {
     }
 
     private fun toggleVpnFromTile() {
+        val settings = AppSettingsManager.getInstance(applicationContext)
         val isRunning = GoGoVpnService.serviceRunning.value
         if (isRunning) {
-            // Stop protection immediately without launching any UI
+            // Stop protection/proxy immediately without launching any UI
             val stopIntent = Intent(applicationContext, GoGoVpnService::class.java).apply {
                 action = GoGoVpnService.ACTION_STOP
             }
             try {
                 startService(stopIntent)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop VPN from tile: ${e.message}", e)
+                Log.e(TAG, "Failed to stop service from tile: ${e.message}", e)
             }
             applyTileUi(
                 state = Tile.STATE_INACTIVE,
-                subtitle = getString(R.string.qs_tile_off)
+                subtitle = if (settings.isTelegramOnlyMode) {
+                    getString(R.string.qs_tile_tg_off)
+                } else {
+                    getString(R.string.qs_tile_off)
+                }
             )
+            return
+        }
+
+        if (settings.isTelegramOnlyMode) {
+            // Telegram-Only mode requires NO VPN consent — start foreground MTProto proxy directly
+            val startIntent = GoGoVpnService.buildStartIntent(
+                applicationContext,
+                settings,
+                OperationMode.TELEGRAM_ONLY
+            )
+            try {
+                startForegroundService(startIntent)
+                applyTileUi(
+                    state = Tile.STATE_ACTIVE,
+                    subtitle = getString(R.string.qs_tile_connecting)
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "startForegroundService (TG-Only) from tile failed: ${e.message}", e)
+            }
             return
         }
 
@@ -97,7 +122,6 @@ class GoGoQuickSettingsTileService : TileService() {
         }
 
         // VPN consent already granted -> start foreground service directly from shade
-        val settings = AppSettingsManager.getInstance(applicationContext)
         val startIntent = GoGoVpnService.buildStartIntent(applicationContext, settings)
         try {
             startForegroundService(startIntent)
@@ -138,21 +162,31 @@ class GoGoQuickSettingsTileService : TileService() {
 
     private fun syncTileState() {
         val isRunning = GoGoVpnService.serviceRunning.value
+        val activeMode = GoGoVpnService.activeMode.value
         val status = GoGoVpnService.serviceStatus.value
         val connectingText = getString(R.string.status_connecting)
+        val settings = AppSettingsManager.getInstance(applicationContext)
 
         if (!isRunning) {
             applyTileUi(
                 state = Tile.STATE_INACTIVE,
-                subtitle = getString(R.string.qs_tile_off)
+                subtitle = if (settings.isTelegramOnlyMode) {
+                    getString(R.string.qs_tile_tg_off)
+                } else {
+                    getString(R.string.qs_tile_off)
+                }
             )
         } else if (status == connectingText) {
             applyTileUi(
                 state = Tile.STATE_ACTIVE,
                 subtitle = getString(R.string.qs_tile_connecting)
             )
+        } else if (activeMode == OperationMode.TELEGRAM_ONLY) {
+            applyTileUi(
+                state = Tile.STATE_ACTIVE,
+                subtitle = "TG-прокси :${settings.proxyPort}"
+            )
         } else {
-            val settings = AppSettingsManager.getInstance(applicationContext)
             val (displayTitle, _) = settings.resolveStrategy(settings.selectedStrategyName, settings.customArgs)
             val activeSubtitle = displayTitle.takeIf { it.isNotBlank() } ?: getString(R.string.qs_tile_on)
             applyTileUi(

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gogodpi.app.R
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.OperationMode
+import com.gogodpi.app.service.GoGoVpnService
 import com.gogodpi.app.ui.AppLayoutProfile
 import com.gogodpi.app.ui.Glass
 import com.gogodpi.app.ui.GlassButton
@@ -66,29 +70,36 @@ import com.gogodpi.app.ui.GlassDivider
 import com.gogodpi.app.ui.GlassGroup
 import com.gogodpi.app.ui.GlassListRow
 import com.gogodpi.app.ui.GlassSwitch
+import com.gogodpi.app.ui.rememberCoreV2Telemetry
 
 private data class SettingsCategoryMeta(
+    val id: Int,
     val title: String,
     val shortTitle: String,
     val subtitle: String
 )
 
 private val SettingsCategories = listOf(
-    SettingsCategoryMeta("Запуск и фон", "Запуск", "Автостарт, батарея"),
-    SettingsCategoryMeta("Сеть и DNS", "Сеть", "DNS, MTU, LAN, YT-WS"),
-    SettingsCategoryMeta("Защита и Watchdog", "Защита", "Автосмена, туннель"),
-    SettingsCategoryMeta("Telegram и Отчёт", "Telegram", "Прокси, отчёт, обновления")
+    SettingsCategoryMeta(0, "Общие", "Общие", "Режим, автостарт, фон"),
+    SettingsCategoryMeta(1, "Сеть и защита", "Сеть", "DNS, MTU, LAN, туннель"),
+    SettingsCategoryMeta(2, "Монитор", "Монитор", "Телеметрия и логи Core v2"),
+    SettingsCategoryMeta(3, "О приложении", "Инфо", "Версия, обновления, прокси")
 )
 
 @Composable
 fun SettingsTab(
     settings: AppSettingsManager,
     settingsVersion: Int,
+    operationMode: OperationMode,
+    isRunning: Boolean,
+    isTelegramOnly: Boolean,
+    hasLogErrors: Boolean,
     uiProfile: AppLayoutProfile,
     appVersion: String,
     contentPadding: PaddingValues,
     entryFocusRequester: FocusRequester? = null,
     railFocusRequester: FocusRequester? = null,
+    onChangeOperationMode: (OperationMode) -> Unit,
     onBypassLanChanged: (Boolean) -> Unit,
     onYoutubeWsChanged: (Boolean) -> Unit,
     onOpenDns: () -> Unit,
@@ -98,10 +109,16 @@ fun SettingsTab(
     onOpenBattery: () -> Unit,
     onOpenTelegramProxy: () -> Unit,
     onCopyReport: () -> Unit,
+    onClearLogs: () -> Unit,
     onAddQuickSettingsTile: (() -> Unit)? = null,
     onCheckUpdates: () -> Unit
 ) {
-    var selectedCategory by rememberSaveable { mutableIntStateOf(1) } // Default to Сеть и DNS
+    var selectedCategory by rememberSaveable { mutableIntStateOf(0) } // Default to Общие
+    val visibleCategories = remember(uiProfile.isExpanded) {
+        if (uiProfile.isExpanded) SettingsCategories.filter { it.id != 2 } else SettingsCategories
+    }
+    val activeCat = visibleCategories.find { it.id == selectedCategory } ?: visibleCategories.first()
+    val activeCategoryId = activeCat.id
     val rightPaneFocus = remember { FocusRequester() }
 
     var autoOpen by remember(settingsVersion) { mutableStateOf(settings.autoConnectOnOpen) }
@@ -126,6 +143,8 @@ fun SettingsTab(
     val mtuVal = remember(settingsVersion) { "${settings.vpnMtu} B" }
     val batteryIgnored = remember(settingsVersion) { settings.isBatteryOptimizationIgnored() }
 
+    val tgOnlyMode = operationMode == OperationMode.TELEGRAM_ONLY
+
     @Composable
     fun CategoryContent(catIdx: Int, firstItemFocus: FocusRequester?) {
         val firstMod = if (firstItemFocus != null) Modifier.focusRequester(firstItemFocus) else Modifier
@@ -133,9 +152,24 @@ fun SettingsTab(
             0 -> {
                 GlassGroup {
                     GlassListRow(
-                        title = "Подключаться при открытии",
-                        subtitle = "Автоматический старт защиты при входе в GoGoDPI",
+                        title = "Только Telegram (без VPN)",
+                        subtitle = "Локальный MTProto-прокси без системного VPN",
                         modifier = firstMod,
+                        icon = Icons.AutoMirrored.Filled.Send,
+                        iconColor = Glass.Telegram,
+                        onClick = {
+                            onChangeOperationMode(if (tgOnlyMode) OperationMode.FULL_VPN else OperationMode.TELEGRAM_ONLY)
+                        },
+                        trailing = {
+                            GlassSwitch(tgOnlyMode) { enabled ->
+                                onChangeOperationMode(if (enabled) OperationMode.TELEGRAM_ONLY else OperationMode.FULL_VPN)
+                            }
+                        }
+                    )
+                    GlassDivider()
+                    GlassListRow(
+                        title = "Подключаться при открытии",
+                        subtitle = "Автозапуск защиты при входе в GoGoDPI",
                         icon = Icons.Default.PowerSettingsNew,
                         iconColor = Glass.Green,
                         onClick = {
@@ -152,7 +186,7 @@ fun SettingsTab(
                     GlassDivider()
                     GlassListRow(
                         title = "Автозапуск при загрузке",
-                        subtitle = "Поднимать туннель после включения ТВ или телефона",
+                        subtitle = "Старт защиты после включения устройства",
                         icon = Icons.Default.Bolt,
                         iconColor = Glass.Orange,
                         onClick = {
@@ -180,7 +214,7 @@ fun SettingsTab(
                         GlassDivider()
                         GlassListRow(
                             title = "Плитка в шторке Android",
-                            subtitle = "Быстрое включение и выключение из панели уведомлений",
+                            subtitle = "Быстрый запуск из шторки уведомлений",
                             icon = Icons.Default.Widgets,
                             iconColor = Glass.Cyan,
                             value = "Добавить",
@@ -193,9 +227,27 @@ fun SettingsTab(
             1 -> {
                 GlassGroup {
                     GlassListRow(
+                        title = "DNS Сервер",
+                        subtitle = "Защита от подмены ответов провайдером",
+                        modifier = firstMod,
+                        icon = Icons.Default.Dns,
+                        iconColor = Glass.Blue,
+                        value = dnsTitle,
+                        onClick = onOpenDns
+                    )
+                    GlassDivider()
+                    GlassListRow(
+                        title = "MTU / MSS",
+                        subtitle = "Размер пакета против фрагментации",
+                        icon = Icons.Default.Speed,
+                        iconColor = Glass.Teal,
+                        value = mtuVal,
+                        onClick = onOpenMtu
+                    )
+                    GlassDivider()
+                    GlassListRow(
                         title = "Локальная сеть напрямую",
                         subtitle = "ПК, ТВ-пульт, ADB и роутер без VPN",
-                        modifier = firstMod,
                         icon = Icons.Default.Lan,
                         iconColor = Glass.Cyan,
                         onClick = {
@@ -214,7 +266,7 @@ fun SettingsTab(
                     GlassDivider()
                     GlassListRow(
                         title = "YouTube WS (Window Clamp)",
-                        subtitle = "Авто-сжатие TCP-окна GGC на рукопожатии + снятие для 4K",
+                        subtitle = "Сжатие TCP-окна на старте и разгон 4K",
                         icon = Icons.Default.Tune,
                         iconColor = Glass.Red,
                         onClick = {
@@ -232,53 +284,77 @@ fun SettingsTab(
                     )
                     GlassDivider()
                     GlassListRow(
-                        title = "DNS Сервер",
-                        subtitle = "Защита от подмены ответов провайдером",
-                        icon = Icons.Default.Dns,
-                        iconColor = Glass.Blue,
-                        value = dnsTitle,
-                        onClick = onOpenDns
-                    )
-                    GlassDivider()
-                    GlassListRow(
-                        title = "MTU / MSS",
-                        subtitle = "Оптимальный размер пакета против фрагментации",
-                        icon = Icons.Default.Speed,
-                        iconColor = Glass.Teal,
-                        value = mtuVal,
-                        onClick = onOpenMtu
-                    )
-                }
-            }
-            2 -> {
-                GlassGroup {
-                    GlassListRow(
-                        title = "Watchdog контроль связи",
-                        subtitle = "Авто-смена стратегии на резервную при 3 сбоях",
-                        modifier = firstMod,
-                        icon = Icons.Default.Shield,
-                        iconColor = Glass.Purple,
-                        value = watchdogVal,
-                        onClick = onOpenWatchdog
-                    )
-                    GlassDivider()
-                    GlassListRow(
                         title = "Туннель приложений",
-                        subtitle = "Выбор программ, идущих через обход GoGoDPI",
+                        subtitle = "Выбор приложений для обхода DPI",
                         icon = Icons.Default.Router,
                         iconColor = Glass.Orange,
                         value = tunnelVal,
                         onClick = onOpenSplitTunnel
                     )
+                    GlassDivider()
+                    GlassListRow(
+                        title = "Watchdog контроль связи",
+                        subtitle = "Автосмена стратегии при 3 сбоях",
+                        icon = Icons.Default.Shield,
+                        iconColor = Glass.Purple,
+                        value = watchdogVal,
+                        onClick = onOpenWatchdog
+                    )
                 }
+            }
+            2 -> {
+                // Monitor is rendered directly inside the bounded container so LazyColumn fills available space
             }
             else -> {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = Glass.RowShape,
+                        contentPadding = PaddingValues(14.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_gogodpi_logo),
+                                contentDescription = "GoGoDPI",
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "GoGoDPI $appVersion",
+                                    color = Glass.Label,
+                                    fontSize = 15.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = Glass.CompactTextStyle
+                                )
+                                Text(
+                                    text = "Ядро GoGoDPI Core v2 + TG-WS · локальная работа без внешних серверов",
+                                    color = Glass.Secondary,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    style = Glass.CompactTextStyle
+                                )
+                            }
+                        }
+                    }
+
                     GlassGroup {
+                        GlassListRow(
+                            title = "Проверить обновления",
+                            subtitle = "Сверка с последним релизом на GitHub",
+                            modifier = firstMod,
+                            icon = Icons.Default.SystemUpdate,
+                            iconColor = Glass.Green,
+                            value = appVersion,
+                            onClick = onCheckUpdates
+                        )
+                        GlassDivider()
                         GlassListRow(
                             title = "Прокси для Telegram",
                             subtitle = tgSubtitle,
-                            modifier = firstMod,
                             icon = Icons.AutoMirrored.Filled.Send,
                             iconColor = Glass.Telegram,
                             onClick = onOpenTelegramProxy
@@ -292,45 +368,29 @@ fun SettingsTab(
                             showChevron = false,
                             onClick = onCopyReport
                         )
-                        GlassDivider()
-                        GlassListRow(
-                            title = "Проверить наличие обновлений",
-                            subtitle = "Сверка с последним релизом на GitHub",
-                            icon = Icons.Default.SystemUpdate,
-                            iconColor = Glass.Green,
-                            value = appVersion,
-                            onClick = onCheckUpdates
-                        )
-                    }
-
-                    // Compact About Footer
-                    GlassCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = Glass.RowShape,
-                        contentPadding = PaddingValues(14.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Image(
-                                painter = painterResource(id = R.drawable.ic_gogodpi_logo),
-                                contentDescription = "GoGoDPI",
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text("GoGoDPI $appVersion", color = Glass.Label, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "Ядро GoGoDPI Core v2 + TG-WS · локальная работа без внешних серверов",
-                                    color = Glass.Secondary,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
                     }
                 }
             }
         }
+    }
+
+    @Composable
+    fun MonitorCategoryContent(firstItemFocus: FocusRequester?) {
+        val logs by GoGoVpnService.logFlow.collectAsState()
+        val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
+        DiagnosticsTab(
+            logs = logs,
+            telemetry = diagTelemetry,
+            isRunning = isRunning,
+            isTelegramOnly = isTelegramOnly,
+            uiProfile = uiProfile,
+            contentPadding = PaddingValues(0.dp),
+            embedded = true,
+            entryFocusRequester = firstItemFocus,
+            railFocusRequester = null,
+            onCopyReport = onCopyReport,
+            onClearLogs = onClearLogs
+        )
     }
 
     Box(
@@ -347,46 +407,65 @@ fun SettingsTab(
                     .widthIn(max = 1180.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // Left 4 Categories
+                // Left Categories (3 on TV/Tablet; Monitor is a dedicated top-level tab)
                 Column(
                     modifier = Modifier
                         .weight(0.34f)
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    SettingsCategories.forEachIndexed { idx, cat ->
-                        val isSel = selectedCategory == idx
+                    visibleCategories.forEachIndexed { idx, cat ->
+                        val isSel = activeCategoryId == cat.id
                         val catMod = Modifier
                             .fillMaxWidth()
                             .then(if (idx == 0 && entryFocusRequester != null) Modifier.focusRequester(entryFocusRequester) else Modifier)
                             .then(if (railFocusRequester != null) Modifier.focusProperties { left = railFocusRequester } else Modifier)
                             .focusProperties { right = rightPaneFocus }
                             .onFocusChanged { st ->
-                                if (st.isFocused) selectedCategory = idx
+                                if (st.isFocused) selectedCategory = cat.id
                             }
                         GlassCard(
                             modifier = catMod,
-                            onClick = { selectedCategory = idx },
+                            onClick = { selectedCategory = cat.id },
                             shape = Glass.RowShape,
                             tint = if (isSel) Color.White.copy(alpha = 0.11f) else Color.Unspecified,
                             focusColor = Color.White,
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
                         ) {
-                            Text(
-                                text = cat.title,
-                                color = if (isSel) Glass.Label else Glass.Secondary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(2.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = cat.title,
+                                    color = if (isSel) Glass.Label else Glass.Secondary,
+                                    fontSize = 15.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = Glass.CompactTextStyle,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (cat.id == 2 && hasLogErrors && !isSel) {
+                                    Box(
+                                        Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Glass.Red)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
                             Text(
                                 text = cat.subtitle,
                                 color = Glass.Tertiary,
                                 fontSize = 12.sp,
+                                lineHeight = 15.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                style = Glass.CompactTextStyle
                             )
                         }
                     }
@@ -398,35 +477,52 @@ fun SettingsTab(
                         .weight(0.66f)
                         .fillMaxHeight(),
                     shape = Glass.CardShape,
-                    contentPadding = PaddingValues(18.dp)
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = SettingsCategories[selectedCategory].title,
+                                text = activeCat.title,
                                 color = Glass.Label,
                                 fontSize = 19.sp,
-                                fontWeight = FontWeight.ExtraBold
+                                lineHeight = 23.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                style = Glass.CompactTextStyle
                             )
-                            CategoryContent(selectedCategory, rightPaneFocus)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            ) {
+                                if (activeCategoryId == 2) {
+                                    MonitorCategoryContent(rightPaneFocus)
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        CategoryContent(activeCategoryId, rightPaneFocus)
+                                    }
+                                }
+                            }
                         }
                         Column {
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(8.dp))
                             Box(
                                 Modifier
                                     .fillMaxWidth()
                                     .height(1.dp)
                                     .background(Glass.Separator)
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -447,27 +543,43 @@ fun SettingsTab(
                 }
             }
         } else {
-            // ── Compact Smartphone Settings (4 Category Chips + Clean Pane) ─
+            // ── Compact Smartphone Settings (4 Category Chips + Bounded Pane) ─
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SettingsCategories.forEachIndexed { idx, cat ->
+                    visibleCategories.forEach { cat ->
                         GlassChip(
                             label = cat.shortTitle,
-                            selected = selectedCategory == idx,
-                            onClick = { selectedCategory = idx },
-                            modifier = Modifier.weight(1f)
+                            selected = activeCategoryId == cat.id,
+                            onClick = { selectedCategory = cat.id },
+                            modifier = Modifier.weight(1f),
+                            fillWidth = true
                         )
                     }
                 }
-                CategoryContent(selectedCategory, null)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    if (activeCategoryId == 2) {
+                        MonitorCategoryContent(null)
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CategoryContent(activeCategoryId, null)
+                        }
+                    }
+                }
             }
         }
     }
