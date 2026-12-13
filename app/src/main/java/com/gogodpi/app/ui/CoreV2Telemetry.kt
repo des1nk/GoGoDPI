@@ -41,7 +41,26 @@ data class CoreV2StatsSnapshot(
 )
 
 /**
- * Shared single-poller telemetry hub so multiple mounted tabs (e.g. TV Dashboard + Settings Monitor)
+ * Fixed-capacity rolling history of Core v2 telemetry samples for live Monitor sparklines.
+ * Bounded to [MAX_SAMPLES] points so memory usage stays constant O(1) across multi-day sessions.
+ */
+data class CoreV2TelemetryHistory(
+    val tlsActivity: List<Float> = emptyList(),
+    val failoverActivity: List<Float> = emptyList(),
+    val deadIpSeries: List<Float> = emptyList(),
+    val quicWsActivity: List<Float> = emptyList(),
+    val tgActiveSeries: List<Float> = emptyList(),
+    val tgTotalActivity: List<Float> = emptyList(),
+    val tgPoolSeries: List<Float> = emptyList(),
+    val tgTransportActivity: List<Float> = emptyList()
+) {
+    companion object {
+        const val MAX_SAMPLES = 20
+    }
+}
+
+/**
+ * Shared single-poller telemetry hub so multiple mounted tabs (e.g. TV Dashboard + Monitor)
  * share one /stats connection loop while at least one active UI observer is foregrounded.
  */
 private object CoreV2TelemetryHub {
@@ -50,8 +69,74 @@ private object CoreV2TelemetryHub {
     private val _snapshot = MutableStateFlow(CoreV2StatsSnapshot())
     val snapshot: StateFlow<CoreV2StatsSnapshot> = _snapshot.asStateFlow()
 
+    private val _history = MutableStateFlow(CoreV2TelemetryHistory())
+    val history: StateFlow<CoreV2TelemetryHistory> = _history.asStateFlow()
+
+    private var prevSnapshot: CoreV2StatsSnapshot? = null
+    private val tlsBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val failoverBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val deadIpBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val quicWsBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val tgActiveBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val tgTotalBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val tgPoolBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+    private val tgTransportBuf = ArrayDeque<Float>(CoreV2TelemetryHistory.MAX_SAMPLES)
+
     private var activeConsumers = 0
     private var pollingJob: Job? = null
+
+    private fun ArrayDeque<Float>.pushSample(v: Float) {
+        if (size >= CoreV2TelemetryHistory.MAX_SAMPLES) removeFirst()
+        addLast(v.coerceAtLeast(0f))
+    }
+
+    private fun recordSample(cur: CoreV2StatsSnapshot) {
+        synchronized(lock) {
+            val prev = prevSnapshot
+            val tlsDelta = if (prev != null) (cur.tlsDesynced - prev.tlsDesynced).coerceAtLeast(0L).toFloat()
+            else cur.tlsDesynced.coerceAtMost(12L).toFloat()
+            val failoverDelta = if (prev != null) {
+                ((cur.ipFailoverRecovered - prev.ipFailoverRecovered) + (cur.antiStallRecovered - prev.antiStallRecovered))
+                    .coerceAtLeast(0L).toFloat()
+            } else cur.ipFailoverRecovered.coerceAtMost(8L).toFloat()
+            val deadVal = if (prev != null) {
+                ((cur.deadIpBypassed - prev.deadIpBypassed).coerceAtLeast(0L) + cur.deadIpsCount).toFloat()
+            } else (cur.deadIpsCount + cur.deadIpBypassed.coerceAtMost(6L)).toFloat()
+            val quicWsDelta = if (prev != null) {
+                ((cur.quicDropped - prev.quicDropped) + (cur.windowUnclamps - prev.windowUnclamps))
+                    .coerceAtLeast(0L).toFloat()
+            } else (cur.quicDropped + cur.windowUnclamps).coerceAtMost(12L).toFloat()
+
+            val tgTotalDelta = if (prev != null) (cur.tgTotalConns - prev.tgTotalConns).coerceAtLeast(0L).toFloat()
+            else cur.tgTotalConns.coerceAtMost(10L).toFloat()
+            val tgTransportCur = cur.tgWsDirect + cur.tgCfFallback + cur.tgTcpFallback
+            val tgTransportPrev = if (prev != null) prev.tgWsDirect + prev.tgCfFallback + prev.tgTcpFallback else tgTransportCur
+            val tgTransportDelta = if (prev != null) (tgTransportCur - tgTransportPrev).coerceAtLeast(0L).toFloat()
+            else tgTransportCur.coerceAtMost(10L).toFloat()
+
+            tlsBuf.pushSample(tlsDelta)
+            failoverBuf.pushSample(failoverDelta)
+            deadIpBuf.pushSample(deadVal)
+            quicWsBuf.pushSample(quicWsDelta)
+            tgActiveBuf.pushSample(cur.tgActiveConns.toFloat())
+            tgTotalBuf.pushSample(tgTotalDelta)
+            tgPoolBuf.pushSample(cur.tgPoolReady.toFloat())
+            tgTransportBuf.pushSample(tgTransportDelta)
+
+            prevSnapshot = cur
+            _snapshot.value = cur
+            _history.value = CoreV2TelemetryHistory(
+                tlsActivity = ArrayList(tlsBuf),
+                failoverActivity = ArrayList(failoverBuf),
+                deadIpSeries = ArrayList(deadIpBuf),
+                quicWsActivity = ArrayList(quicWsBuf),
+                tgActiveSeries = ArrayList(tgActiveBuf),
+                tgTotalActivity = ArrayList(tgTotalBuf),
+                tgPoolSeries = ArrayList(tgPoolBuf),
+                tgTransportActivity = ArrayList(tgTransportBuf)
+            )
+        }
+    }
 
     fun acquire() {
         synchronized(lock) {
@@ -61,9 +146,9 @@ private object CoreV2TelemetryHub {
                     while (isActive) {
                         val fetched = fetchCoreV2Stats()
                         if (fetched != null) {
-                            _snapshot.value = fetched
+                            recordSample(fetched)
                         }
-                        delay(2500L)
+                        delay(2000L)
                     }
                 }
             }
@@ -82,8 +167,18 @@ private object CoreV2TelemetryHub {
 
     fun resetIfStopped() {
         synchronized(lock) {
-            if (activeConsumers == 0 && _snapshot.value.isLive) {
+            if (activeConsumers == 0 && (_snapshot.value.isLive || prevSnapshot != null)) {
+                prevSnapshot = null
+                tlsBuf.clear()
+                failoverBuf.clear()
+                deadIpBuf.clear()
+                quicWsBuf.clear()
+                tgActiveBuf.clear()
+                tgTotalBuf.clear()
+                tgPoolBuf.clear()
+                tgTransportBuf.clear()
                 _snapshot.value = CoreV2StatsSnapshot()
+                _history.value = CoreV2TelemetryHistory()
             }
         }
     }
@@ -115,6 +210,34 @@ fun rememberCoreV2Telemetry(isRunning: Boolean): State<CoreV2StatsSnapshot> {
     }
 
     return CoreV2TelemetryHub.snapshot.collectAsState()
+}
+
+/**
+ * Collects rolling sparkline history from the shared [CoreV2TelemetryHub] without spawning
+ * any additional network pollers or timers.
+ */
+@Composable
+fun rememberCoreV2TelemetryHistory(isRunning: Boolean): State<CoreV2TelemetryHistory> {
+    val uiForeground = LocalUiForeground.current
+    val active = isRunning && uiForeground
+
+    DisposableEffect(active) {
+        if (active) {
+            CoreV2TelemetryHub.acquire()
+        } else if (!isRunning) {
+            CoreV2TelemetryHub.resetIfStopped()
+        }
+        onDispose {
+            if (active) {
+                CoreV2TelemetryHub.release()
+            }
+            if (!isRunning) {
+                CoreV2TelemetryHub.resetIfStopped()
+            }
+        }
+    }
+
+    return CoreV2TelemetryHub.history.collectAsState()
 }
 
 private fun fetchCoreV2Stats(): CoreV2StatsSnapshot? {

@@ -21,8 +21,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -36,18 +40,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gogodpi.app.ui.AppLayoutProfile
 import com.gogodpi.app.ui.CoreV2StatsSnapshot
+import com.gogodpi.app.ui.CoreV2TelemetryHistory
 import com.gogodpi.app.ui.Glass
 import com.gogodpi.app.ui.GlassCard
 import com.gogodpi.app.ui.GlassChip
@@ -132,8 +147,13 @@ private fun parseHumanEvent(raw: String): HumanEvent {
 fun DiagnosticsTab(
     logs: List<String>,
     telemetry: CoreV2StatsSnapshot,
+    history: CoreV2TelemetryHistory = CoreV2TelemetryHistory(),
     isRunning: Boolean,
     isTelegramOnly: Boolean = false,
+    activeStrategyTitle: String = "",
+    dnsLabel: String = "",
+    mtuLabel: String = "",
+    proxyPort: Int = 1443,
     uiProfile: AppLayoutProfile,
     contentPadding: PaddingValues,
     embedded: Boolean = false,
@@ -183,7 +203,8 @@ fun DiagnosticsTab(
             },
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // ── 1. Live Telemetry Tiles (VPN Core v2 OR Telegram-Only) ──────
+            // ── 1. Live Telemetry Tiles + Real-Time Sparkline Charts ────────
+            val sparkHeight = if (uiProfile.isExpanded) 26.dp else 22.dp
             if (isTelegramOnly) {
                 if (uiProfile.isExpanded) {
                     Row(
@@ -196,13 +217,19 @@ fun DiagnosticsTab(
                             sub = if (isRunning) "Без VPN" else "Прокси выкл",
                             accent = Glass.Telegram,
                             tint = Glass.Telegram.copy(alpha = 0.09f),
+                            samples = history.tgActiveSeries,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatTile(
                             label = "Всего",
                             value = if (isRunning) "${telemetry.tgTotalConns}" else "—",
                             sub = "MTProto WS",
-                            accent = Glass.Label,
+                            accent = Glass.Cyan,
+                            samples = history.tgTotalActivity,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatTile(
@@ -211,13 +238,19 @@ fun DiagnosticsTab(
                             sub = "Готово",
                             accent = Glass.Green,
                             tint = Glass.Green.copy(alpha = 0.09f),
+                            samples = history.tgPoolSeries,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatTile(
                             label = "WS / CF",
                             value = if (isRunning) "${telemetry.tgWsDirect} / ${telemetry.tgCfFallback}" else "—",
                             sub = "TCP: ${telemetry.tgTcpFallback}",
-                            accent = Glass.Cyan,
+                            accent = Glass.Orange,
+                            samples = history.tgTransportActivity,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -232,6 +265,9 @@ fun DiagnosticsTab(
                             sub = "Всего: ${telemetry.tgTotalConns}",
                             accent = Glass.Telegram,
                             tint = Glass.Telegram.copy(alpha = 0.09f),
+                            samples = history.tgActiveSeries,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatTile(
@@ -240,6 +276,9 @@ fun DiagnosticsTab(
                             sub = "Готово",
                             accent = Glass.Green,
                             tint = Glass.Green.copy(alpha = 0.09f),
+                            samples = history.tgPoolSeries,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatTile(
@@ -247,6 +286,9 @@ fun DiagnosticsTab(
                             value = if (isRunning) "${telemetry.tgWsDirect}/${telemetry.tgCfFallback}" else "—",
                             sub = "TCP: ${telemetry.tgTcpFallback}",
                             accent = Glass.Cyan,
+                            samples = history.tgTransportActivity,
+                            isLive = isRunning,
+                            sparkHeight = sparkHeight,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -260,7 +302,10 @@ fun DiagnosticsTab(
                         label = "TLS-обход",
                         value = if (isRunning) "${telemetry.tlsDesynced}" else "—",
                         sub = if (isRunning) "Сокетов: ${telemetry.totalConnections}" else "Туннель выкл",
-                        accent = Glass.Label,
+                        accent = Glass.Cyan,
+                        samples = history.tlsActivity,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
@@ -269,14 +314,20 @@ fun DiagnosticsTab(
                         sub = "Превью и YT",
                         accent = Glass.Green,
                         tint = Glass.Green.copy(alpha = 0.09f),
+                        samples = history.failoverActivity,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
                         label = "Обход IP",
                         value = if (isRunning) "${telemetry.deadIpBypassed}" else "—",
                         sub = "Мёртвых: ${telemetry.deadIpsCount}",
-                        accent = Glass.Cyan,
-                        tint = Glass.Cyan.copy(alpha = 0.09f),
+                        accent = Glass.Purple,
+                        tint = Glass.Purple.copy(alpha = 0.08f),
+                        samples = history.deadIpSeries,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
@@ -284,6 +335,9 @@ fun DiagnosticsTab(
                         value = if (isRunning) "${telemetry.quicDropped} / ${telemetry.windowUnclamps}" else "—",
                         sub = "Core v2",
                         accent = Glass.Orange,
+                        samples = history.quicWsActivity,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -298,6 +352,9 @@ fun DiagnosticsTab(
                         sub = "Спасено",
                         accent = Glass.Green,
                         tint = Glass.Green.copy(alpha = 0.09f),
+                        samples = history.failoverActivity,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
@@ -306,13 +363,19 @@ fun DiagnosticsTab(
                         sub = "Мёртвых: ${telemetry.deadIpsCount}",
                         accent = Glass.Cyan,
                         tint = Glass.Cyan.copy(alpha = 0.09f),
+                        samples = history.deadIpSeries,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryStatTile(
                         label = "TLS",
                         value = if (isRunning) "${telemetry.tlsDesynced}" else "—",
                         sub = "Сокетов",
-                        accent = Glass.Label,
+                        accent = Glass.Purple,
+                        samples = history.tlsActivity,
+                        isLive = isRunning,
+                        sparkHeight = sparkHeight,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -389,22 +452,33 @@ fun DiagnosticsTab(
                     Spacer(Modifier.height(10.dp))
 
                     if (visibleLogs.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(Icons.Default.Terminal, null, tint = Glass.Cyan, modifier = Modifier.size(34.dp))
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    text = if (errorsOnly) "Ошибок не обнаружено" else "Событий пока нет. Включите защиту на вкладке «Защита».",
-                                    color = Glass.Secondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 19.sp,
-                                    textAlign = TextAlign.Center
-                                )
+                        if (!errorsOnly && !isRunning) {
+                            SystemReadinessChecklist(
+                                activeStrategyTitle = activeStrategyTitle.ifBlank { "Core v2 Базовая" },
+                                dnsLabel = dnsLabel.ifBlank { "Google DNS" },
+                                mtuLabel = mtuLabel.ifBlank { "1400 B" },
+                                proxyPort = proxyPort,
+                                isTelegramOnly = isTelegramOnly,
+                                compact = compactBar
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Default.Terminal, null, tint = Glass.Cyan, modifier = Modifier.size(34.dp))
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = if (errorsOnly) "Ошибок не обнаружено" else "Ожидание сетевых событий…",
+                                        color = Glass.Secondary,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -435,9 +509,9 @@ fun DiagnosticsTab(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
+                                            .clip(EventRowShape)
                                             .background(Glass.SurfaceRecessed)
-                                            .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(14.dp))
+                                            .border(1.dp, Color.White.copy(alpha = 0.06f), EventRowShape)
                                             .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
@@ -493,6 +567,124 @@ fun DiagnosticsTab(
     }
 }
 
+private val EventRowShape = RoundedCornerShape(14.dp)
+private val ReadinessRowShape = RoundedCornerShape(13.dp)
+private val SparkGuideDash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+
+@Composable
+private fun SystemReadinessChecklist(
+    activeStrategyTitle: String,
+    dnsLabel: String,
+    mtuLabel: String,
+    proxyPort: Int,
+    isTelegramOnly: Boolean,
+    compact: Boolean
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = if (compact) 2.dp else 4.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 8.dp)
+    ) {
+        Text(
+            text = "ГОТОВНОСТЬ УЗЛОВ CORE V2",
+            color = Glass.Tertiary,
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.85.sp,
+            style = Glass.CompactTextStyle
+        )
+        ReadinessRow(
+            icon = Icons.Default.Memory,
+            iconTint = Glass.Green,
+            label = if (compact) "Движок" else "Движок обхода",
+            status = "GoGoDPI Core v2 · готов",
+            statusColor = Glass.Green,
+            compact = compact
+        )
+        ReadinessRow(
+            icon = Icons.Default.Shield,
+            iconTint = if (isTelegramOnly) Glass.Telegram else Glass.Cyan,
+            label = when {
+                isTelegramOnly -> if (compact) "Режим" else "Активный режим"
+                compact -> "Стратегия"
+                else -> "Активная стратегия"
+            },
+            status = if (isTelegramOnly) "Только Telegram (без VPN)" else activeStrategyTitle,
+            statusColor = if (isTelegramOnly) Glass.Telegram else Glass.Cyan,
+            compact = compact
+        )
+        ReadinessRow(
+            icon = Icons.Default.Dns,
+            iconTint = Glass.Blue,
+            label = if (compact) "DNS и MTU" else "Резолвер DNS и MTU",
+            status = "$dnsLabel · $mtuLabel",
+            statusColor = Glass.Label,
+            compact = compact
+        )
+        ReadinessRow(
+            icon = Icons.AutoMirrored.Filled.Send,
+            iconTint = Glass.Telegram,
+            label = if (compact) "Прокси Telegram" else "Локальный прокси Telegram",
+            status = "MTProto :$proxyPort · готов",
+            statusColor = Glass.Telegram,
+            compact = compact
+        )
+    }
+}
+
+@Composable
+private fun ReadinessRow(
+    icon: ImageVector,
+    iconTint: Color,
+    label: String,
+    status: String,
+    statusColor: Color,
+    compact: Boolean
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ReadinessRowShape)
+            .background(Glass.SurfaceRecessed)
+            .border(1.dp, Color.White.copy(alpha = 0.06f), ReadinessRowShape)
+            .padding(horizontal = if (compact) 11.dp else 14.dp, vertical = if (compact) 9.dp else 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(16.dp))
+            Text(
+                text = label,
+                color = Glass.Secondary,
+                fontSize = if (compact) 12.sp else 13.sp,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = Glass.CompactTextStyle
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = status,
+            color = statusColor,
+            fontSize = if (compact) 11.5.sp else 12.5.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            style = Glass.CompactTextStyle,
+            modifier = Modifier.weight(0.95f, fill = false)
+        )
+    }
+}
+
 @Composable
 private fun TelemetryStatTile(
     label: String,
@@ -500,6 +692,9 @@ private fun TelemetryStatTile(
     sub: String,
     accent: Color,
     tint: Color = Color.Unspecified,
+    samples: List<Float> = emptyList(),
+    isLive: Boolean = false,
+    sparkHeight: Dp = 24.dp,
     modifier: Modifier = Modifier
 ) {
     GlassCard(
@@ -508,10 +703,175 @@ private fun TelemetryStatTile(
         tint = tint,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Text(label, color = Glass.Secondary, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = Glass.CompactTextStyle)
-        Spacer(Modifier.height(5.dp))
-        Text(value, color = accent, fontSize = 21.sp, lineHeight = 24.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, style = Glass.CompactTextStyle)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = Glass.Secondary,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = Glass.CompactTextStyle,
+                modifier = Modifier.weight(1f)
+            )
+            if (isLive) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.85f))
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = value,
+            color = if (isLive) accent else Glass.Label,
+            fontSize = 20.sp,
+            lineHeight = 23.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1,
+            style = Glass.CompactTextStyle
+        )
+        Spacer(Modifier.height(4.dp))
+        TelemetrySparkline(
+            samples = samples,
+            accent = accent,
+            isLive = isLive,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(sparkHeight)
+        )
         Spacer(Modifier.height(3.dp))
-        Text(sub, color = Glass.Tertiary, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = Glass.CompactTextStyle)
+        Text(
+            text = sub,
+            color = Glass.Tertiary,
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = Glass.CompactTextStyle
+        )
     }
+}
+
+/**
+ * Zero-allocation GPU Canvas smooth sparkline area chart for live Core v2 telemetry tiles.
+ * Reuses preallocated [Path] instances and cached vertical gradient fills.
+ */
+@Composable
+private fun TelemetrySparkline(
+    samples: List<Float>,
+    accent: Color,
+    isLive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
+
+    Box(
+        modifier = modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val padY = 3.dp.toPx()
+            val usableH = (h - padY * 2f).coerceAtLeast(2f)
+            val strokeW = 1.9.dp.toPx()
+            val dotR = 2.6.dp.toPx()
+            val haloR = 5.4.dp.toPx()
+            val lineStroke = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val areaBrush = Brush.verticalGradient(
+                colors = listOf(
+                    accent.copy(alpha = 0.34f),
+                    accent.copy(alpha = 0.06f),
+                    Color.Transparent
+                ),
+                startY = 0f,
+                endY = h
+            )
+            val guideColor = Color.White.copy(alpha = 0.08f)
+            val idleLineColor = Glass.Tertiary.copy(alpha = 0.28f)
+            val activeLineColor = accent.copy(alpha = 0.94f)
+            val haloColor = accent.copy(alpha = 0.34f)
+            val dotCoreColor = Color.White
+
+            onDrawBehind {
+                if (w <= 2f || h <= 2f) return@onDrawBehind
+                val baseY = h - padY
+                // Subtle mid-height reference guide
+                drawLine(
+                    color = guideColor,
+                    start = Offset(0f, h * 0.5f),
+                    end = Offset(w, h * 0.5f),
+                    strokeWidth = 0.8.dp.toPx(),
+                    pathEffect = SparkGuideDash
+                )
+
+                if (!isLive) {
+                    drawLine(
+                        color = idleLineColor,
+                        start = Offset(0f, baseY - 1f),
+                        end = Offset(w, baseY - 1f),
+                        strokeWidth = 1.3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    return@onDrawBehind
+                }
+
+                // Build normalized points (pad to at least 6 points so first seconds look smooth)
+                val count = samples.size.coerceAtLeast(6)
+                var maxVal = 0f
+                for (v in samples) {
+                    if (v > maxVal) maxVal = v
+                }
+                val normMax = maxVal.coerceAtLeast(1f)
+                val padLeft = (count - samples.size).coerceAtLeast(0)
+                val endX = (w - dotR - 1f).coerceAtLeast(2f)
+                val stepX = endX / (count - 1).coerceAtLeast(1)
+
+                fun pointX(i: Int): Float = i * stepX
+                fun pointY(i: Int): Float {
+                    val sampleIdx = i - padLeft
+                    val v = if (sampleIdx >= 0 && sampleIdx < samples.size) samples[sampleIdx] else 0f
+                    val frac = if (maxVal <= 0.001f) 0.14f else (0.14f + 0.84f * (v / normMax))
+                    return (baseY - frac * usableH).coerceIn(padY, baseY)
+                }
+
+                linePath.reset()
+                fillPath.reset()
+
+                val x0 = pointX(0)
+                val y0 = pointY(0)
+                linePath.moveTo(x0, y0)
+                fillPath.moveTo(x0, h)
+                fillPath.lineTo(x0, y0)
+
+                var prevX = x0
+                var prevY = y0
+                for (i in 1 until count) {
+                    val cx = pointX(i)
+                    val cy = pointY(i)
+                    val midX = (prevX + cx) * 0.5f
+                    linePath.cubicTo(midX, prevY, midX, cy, cx, cy)
+                    fillPath.cubicTo(midX, prevY, midX, cy, cx, cy)
+                    prevX = cx
+                    prevY = cy
+                }
+                fillPath.lineTo(prevX, h)
+                fillPath.close()
+
+                drawPath(path = fillPath, brush = areaBrush)
+                drawPath(path = linePath, color = activeLineColor, style = lineStroke)
+
+                // Live glowing endpoint indicator
+                val tip = Offset(prevX, prevY)
+                drawCircle(color = haloColor, radius = haloR, center = tip)
+                drawCircle(color = activeLineColor, radius = dotR, center = tip)
+                drawCircle(color = dotCoreColor, radius = dotR * 0.45f, center = tip)
+            }
+        }
+    )
 }

@@ -64,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -79,14 +80,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import com.gogodpi.app.benchmark.CustomSynthesizedConfig
 import com.gogodpi.app.benchmark.SmartOptimizationResult
 import com.gogodpi.app.benchmark.StrategyBenchmarkManager
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.AppThemeMode
 import com.gogodpi.app.model.DpiStrategy
 import com.gogodpi.app.model.OperationMode
 import com.gogodpi.app.model.UserCustomStrategy
@@ -113,44 +117,62 @@ import com.gogodpi.app.ui.SmartOptimizationResultDialog
 import com.gogodpi.app.ui.SplitTunnelingDialog
 import com.gogodpi.app.ui.SynthesizedConfigDialog
 import com.gogodpi.app.ui.TargetSelectionDialog
+import com.gogodpi.app.ui.ThemeSelectionDialog
 import com.gogodpi.app.ui.UiBitmapCache
 import com.gogodpi.app.ui.WatchdogDialog
 import com.gogodpi.app.ui.rememberAppLayoutProfile
 import com.gogodpi.app.ui.rememberCoreV2Telemetry
+import com.gogodpi.app.ui.rememberCoreV2TelemetryHistory
 import com.gogodpi.app.ui.screens.DashboardTab
 import com.gogodpi.app.ui.screens.DiagnosticsTab
 import com.gogodpi.app.ui.screens.ProxyType
 import com.gogodpi.app.ui.screens.SettingsTab
 import com.gogodpi.app.ui.screens.StrategyTab
 import com.gogodpi.app.ui.screens.TelegramProxyDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_START_VPN_FROM_TILE = "com.gogodpi.app.EXTRA_START_VPN_FROM_TILE"
+        const val EXTRA_AUTO_FINISH_AFTER_TILE_START = "com.gogodpi.app.EXTRA_AUTO_FINISH_AFTER_TILE_START"
     }
+
+    private var finishAfterTileStart = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val shouldFinish = finishAfterTileStart
+        finishAfterTileStart = false
         if (result.resultCode == Activity.RESULT_OK) {
             previousRunningModeOnSwitch = null
             settings.operationMode = pendingMode
             modeSyncTick++
             triggerService()
+            if (shouldFinish) finish()
         } else {
             previousRunningModeOnSwitch?.let { prev ->
                 settings.operationMode = prev
                 previousRunningModeOnSwitch = null
                 modeSyncTick++
             }
+            vpnPermissionDeniedTick++
             Toast.makeText(this, "Разрешение на VPN необходимо для режима полной защиты", Toast.LENGTH_SHORT).show()
+            if (shouldFinish) finish()
         }
     }
 
     private val settings by lazy { AppSettingsManager.getInstance(applicationContext) }
-    private val benchmarkManager by lazy { StrategyBenchmarkManager(applicationContext) }
+    private var benchmarkManagerInstance: StrategyBenchmarkManager? = null
+    private val benchmarkManager: StrategyBenchmarkManager
+        get() = benchmarkManagerInstance ?: StrategyBenchmarkManager(applicationContext).also {
+            benchmarkManagerInstance = it
+        }
 
     private var pendingMode: OperationMode = OperationMode.FULL_VPN
     private var previousRunningModeOnSwitch: OperationMode? = null
@@ -162,6 +184,8 @@ class MainActivity : ComponentActivity() {
     private var isUiForeground by mutableStateOf(true)
     private var uiTrimVersion by mutableIntStateOf(0)
     private var modeSyncTick by mutableIntStateOf(0)
+    private var vpnPermissionDeniedTick by mutableIntStateOf(0)
+    private var appThemeMode by mutableStateOf(AppThemeMode.STANDARD)
 
     override fun onStart() {
         super.onStart()
@@ -173,6 +197,15 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        benchmarkManagerInstance?.close()
+        benchmarkManagerInstance = null
+        if (isFinishing) {
+            UiBitmapCache.clear()
+        }
+        super.onDestroy()
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         when {
@@ -180,7 +213,7 @@ class MainActivity : ComponentActivity() {
                 isUiForeground = false
                 uiTrimVersion++
                 UiBitmapCache.clear()
-                benchmarkManager.trimTransientCaches(
+                benchmarkManagerInstance?.trimTransientCaches(
                     clearResults = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
                 )
                 if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
@@ -190,7 +223,7 @@ class MainActivity : ComponentActivity() {
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                 uiTrimVersion++
-                benchmarkManager.trimTransientCaches(
+                benchmarkManagerInstance?.trimTransientCaches(
                     clearResults = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                 )
                 GoGoVpnService.trimLogs(maxLines = 80)
@@ -212,18 +245,25 @@ class MainActivity : ComponentActivity() {
         pendingPort = settings.proxyPort
         pendingSecret = settings.secretHex
         pendingCustomArgs = settings.customArgs
+        appThemeMode = settings.appThemeMode
 
         handleTileStartIntentIfNeeded(intent)
 
         setContent {
             CompositionLocalProvider(LocalUiForeground provides isUiForeground) {
-                GoGoGlassTheme {
+                GoGoGlassTheme(themeMode = appThemeMode) {
                     MainAppScreen(
                         context = this,
                         settings = settings,
                         benchmarkManager = benchmarkManager,
+                        appThemeMode = appThemeMode,
+                        onThemeChanged = { newTheme ->
+                            settings.appThemeMode = newTheme
+                            appThemeMode = newTheme
+                        },
                         uiTrimVersion = uiTrimVersion,
                         modeSyncTick = modeSyncTick,
+                        vpnPermissionDeniedTick = vpnPermissionDeniedTick,
                     onToggleService = { start, mode, strategy, port, secret, args ->
                         if (start) {
                             pendingMode = mode
@@ -232,32 +272,33 @@ class MainActivity : ComponentActivity() {
                             pendingSecret = secret
                             pendingCustomArgs = args
 
-                            settings.selectedStrategyName = strategy
-                            settings.proxyPort = port
-                            settings.secretHex = secret
-                            settings.customArgs = args
-
-                            if (mode == OperationMode.TELEGRAM_ONLY) {
-                                previousRunningModeOnSwitch = null
-                                settings.operationMode = OperationMode.TELEGRAM_ONLY
-                                modeSyncTick++
-                                triggerService()
-                            } else {
-                                val prepareIntent = VpnService.prepare(this)
-                                if (prepareIntent != null) {
-                                    previousRunningModeOnSwitch = if (GoGoVpnService.serviceRunning.value &&
-                                        GoGoVpnService.activeMode.value == OperationMode.TELEGRAM_ONLY
-                                    ) {
-                                        OperationMode.TELEGRAM_ONLY
-                                    } else {
-                                        null
-                                    }
-                                    vpnPermissionLauncher.launch(prepareIntent)
-                                } else {
+                            // Single atomic SharedPreferences commit + offload VpnService.prepare() IPC
+                            // off the render frame so TV power-on motion glides at 60fps with zero stutter.
+                            lifecycleScope.launch {
+                                settings.saveLaunchConfig(mode, strategy, port, secret, args)
+                                if (mode == OperationMode.TELEGRAM_ONLY) {
                                     previousRunningModeOnSwitch = null
-                                    settings.operationMode = OperationMode.FULL_VPN
                                     modeSyncTick++
+                                    delay(16)
                                     triggerService()
+                                } else {
+                                    val prepareIntent = withContext(Dispatchers.IO) {
+                                        VpnService.prepare(this@MainActivity)
+                                    }
+                                    if (prepareIntent != null) {
+                                        previousRunningModeOnSwitch = if (GoGoVpnService.serviceRunning.value &&
+                                            GoGoVpnService.activeMode.value == OperationMode.TELEGRAM_ONLY
+                                        ) {
+                                            OperationMode.TELEGRAM_ONLY
+                                        } else {
+                                            null
+                                        }
+                                        vpnPermissionLauncher.launch(prepareIntent)
+                                    } else {
+                                        previousRunningModeOnSwitch = null
+                                        modeSyncTick++
+                                        triggerService()
+                                    }
                                 }
                             }
                         } else {
@@ -304,8 +345,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handleTileStartIntentIfNeeded(launchIntent: Intent?) {
         if (launchIntent?.getBooleanExtra(EXTRA_START_VPN_FROM_TILE, false) != true) return
+        val autoFinish = launchIntent.getBooleanExtra(EXTRA_AUTO_FINISH_AFTER_TILE_START, false)
         launchIntent.removeExtra(EXTRA_START_VPN_FROM_TILE)
-        if (GoGoVpnService.serviceRunning.value) return
+        launchIntent.removeExtra(EXTRA_AUTO_FINISH_AFTER_TILE_START)
+        if (GoGoVpnService.serviceRunning.value) {
+            if (autoFinish) finish()
+            return
+        }
 
         pendingMode = settings.operationMode
         pendingStrategyName = settings.selectedStrategyName
@@ -315,14 +361,17 @@ class MainActivity : ComponentActivity() {
 
         if (pendingMode == OperationMode.TELEGRAM_ONLY) {
             triggerService()
+            if (autoFinish) finish()
             return
         }
 
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
+            finishAfterTileStart = autoFinish
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             triggerService()
+            if (autoFinish) finish()
         }
     }
 
@@ -434,8 +483,11 @@ fun MainAppScreen(
     context: Context,
     settings: AppSettingsManager,
     benchmarkManager: StrategyBenchmarkManager,
+    appThemeMode: AppThemeMode = AppThemeMode.STANDARD,
+    onThemeChanged: (AppThemeMode) -> Unit = {},
     uiTrimVersion: Int = 0,
     modeSyncTick: Int = 0,
+    vpnPermissionDeniedTick: Int = 0,
     onToggleService: (Boolean, OperationMode, String, Int, String, String) -> Unit,
     onHotSwitchStrategy: (String, String) -> Unit,
     onRefreshWatchdog: () -> Unit,
@@ -446,10 +498,44 @@ fun MainAppScreen(
     val layout = rememberAppLayoutProfile()
 
     val isRunning by GoGoVpnService.serviceRunning.collectAsState()
+    val isServiceConnecting by GoGoVpnService.serviceConnecting.collectAsState()
     val activeServiceMode by GoGoVpnService.activeMode.collectAsState()
     val statusText by GoGoVpnService.serviceStatus.collectAsState()
     val connectedSinceMs by GoGoVpnService.connectedSinceMs.collectAsState()
     val hasLogErrors by GoGoVpnService.hasLogErrors.collectAsState()
+
+    // Instant Frame-0 optimistic connecting state so power-on motion starts immediately
+    // with zero perceptible lag regardless of daemon / TUN / Binder startup latency.
+    var optimisticConnecting by remember { mutableStateOf(false) }
+    var sawServiceConnecting by remember { mutableStateOf(false) }
+    LaunchedEffect(isRunning) {
+        if (isRunning) {
+            optimisticConnecting = false
+            sawServiceConnecting = false
+        }
+    }
+    LaunchedEffect(isServiceConnecting) {
+        if (isServiceConnecting) {
+            sawServiceConnecting = true
+        } else if (sawServiceConnecting) {
+            // Service finished connecting attempt (either succeeded or stopped cleanly)
+            optimisticConnecting = false
+            sawServiceConnecting = false
+        }
+    }
+    LaunchedEffect(vpnPermissionDeniedTick) {
+        if (vpnPermissionDeniedTick > 0) {
+            optimisticConnecting = false
+            sawServiceConnecting = false
+        }
+    }
+    LaunchedEffect(optimisticConnecting) {
+        if (optimisticConnecting) {
+            delay(3500L)
+            optimisticConnecting = false
+            sawServiceConnecting = false
+        }
+    }
 
     val isTesting by benchmarkManager.isTesting.collectAsState()
     val isSynthesizing by benchmarkManager.isSynthesizing.collectAsState()
@@ -502,6 +588,7 @@ fun MainAppScreen(
     var showMtuDialog by remember { mutableStateOf(false) }
     var showBatteryDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
     var showSynthesizedDialog by remember { mutableStateOf<CustomSynthesizedConfig?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf<UserCustomStrategy?>(null) }
@@ -587,15 +674,23 @@ fun MainAppScreen(
         Toast.makeText(context, "Переключено на: ${backupStrat.title}", Toast.LENGTH_SHORT).show()
     }
 
+    val isConnecting = !isRunning && (
+        isServiceConnecting ||
+            optimisticConnecting ||
+            statusText.contains("Подключение", ignoreCase = true)
+        )
+    val stateAccentTarget = Glass.stateColor(isRunning, isConnecting, isTgOnlyUi)
+
     fun changeOperationMode(newMode: OperationMode) {
         if (newMode == displayMode) return
-        if (isRunning) {
+        if (isRunning || isConnecting) {
             val toastText = if (newMode == OperationMode.TELEGRAM_ONLY) {
                 "Переключение в режим «Только Telegram» (без VPN)…"
             } else {
                 "Переключение в режим полной защиты (VPN)…"
             }
             Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+            optimisticConnecting = true
             onToggleService(true, newMode, selectedStrategyName, proxyPort, secretHex, customArgs)
         } else {
             selectedMode = newMode
@@ -612,9 +707,6 @@ fun MainAppScreen(
             Toast.LENGTH_SHORT
         ).show()
     }
-
-    val isConnecting = statusText.contains("Подключение", ignoreCase = true)
-    val stateAccentTarget = Glass.stateColor(isRunning, isConnecting, isTgOnlyUi)
 
     fun runSmartOptimization() {
         if (isTelegramOnlyRunning) {
@@ -716,6 +808,7 @@ fun MainAppScreen(
     @Composable
     fun TabSlot(tabIndex: Int, content: @Composable () -> Unit) {
         val isActive = activeScreenKey == tabIndex
+        val parentForeground = LocalUiForeground.current
         if (!layout.isWide) {
             // On touch smartphones, mount strictly the active tab so hidden tabs can never
             // intercept touch hit-testing, steal focus, or waste background recompositions.
@@ -727,7 +820,7 @@ fun MainAppScreen(
             return
         }
         if (tabIndex !in mountedTabs.value) return
-        val tabAlpha by animateFloatAsState(
+        val tabAlphaState = animateFloatAsState(
             targetValue = if (isActive) 1f else 0f,
             animationSpec = tween(durationMillis = if (isActive) 110 else 60, easing = FastOutSlowInEasing),
             label = "tabAlpha$tabIndex"
@@ -742,11 +835,16 @@ fun MainAppScreen(
                 }
                 .focusGroup()
                 .graphicsLayer {
-                    alpha = tabAlpha
-                    translationX = if (isActive || tabAlpha > 0.01f) 0f else 100000f
+                    val a = tabAlphaState.value
+                    alpha = a
+                    translationX = if (isActive || a > 0.01f) 0f else 100000f
                 }
         ) {
-            content()
+            // Propagate tab visibility into LocalUiForeground so off-screen TV tabs
+            // automatically pause infinite animations, timers, telemetry polling, and log diffs!
+            CompositionLocalProvider(LocalUiForeground provides (parentForeground && isActive)) {
+                content()
+            }
         }
     }
 
@@ -803,70 +901,31 @@ fun MainAppScreen(
                             2 -> if (layout.isWide) "Монитор" else "Настройки"
                             else -> "Настройки"
                         }
-                        GlassLargeTitle(headerTitle)
+                        GlassLargeTitle(
+                            text = headerTitle,
+                            compact = !layout.isWide && isRunning && headerTitle.length > 12
+                        )
                     }
 
-                    val statusTint by animateColorAsState(
-                        targetValue = when {
-                            isConnecting -> Glass.Orange.copy(alpha = 0.16f)
-                            isRunning && isTgOnlyUi -> Glass.Telegram.copy(alpha = 0.18f)
-                            isRunning -> Glass.Green.copy(alpha = 0.16f)
-                            else -> Color.White.copy(alpha = 0.05f)
-                        },
-                        animationSpec = tween(250),
-                        label = "statusPillTint"
-                    )
-                    GlassCard(
-                        modifier = Modifier.focusProperties { canFocus = !layout.isTv },
+                    Spacer(Modifier.width(8.dp))
+                    TopBarStatusPill(
+                        isRunning = isRunning,
+                        isConnecting = isConnecting,
+                        isTgOnlyUi = isTgOnlyUi,
+                        connectedSinceMs = connectedSinceMs,
+                        isTv = layout.isTv,
                         onClick = if (layout.isTv) null else {
                             {
                                 if (activeScreenKey != 0) {
                                     selectedTabIndex = 0
                                 } else {
-                                    onToggleService(!isRunning, displayMode, selectedStrategyName, proxyPort, secretHex, customArgs)
+                                    val stopping = isRunning || isConnecting
+                                    optimisticConnecting = !stopping
+                                    onToggleService(!stopping, displayMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                                 }
                             }
-                        },
-                        shape = CircleShape,
-                        tint = statusTint,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            LivePulseDot(
-                                isActive = isRunning,
-                                isConnecting = isConnecting,
-                                activeColor = if (isTgOnlyUi) Glass.Telegram else Glass.Green
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            val label = when {
-                                isConnecting -> "Подключение"
-                                isRunning && isTgOnlyUi -> "TG-прокси"
-                                isRunning -> "Защищено"
-                                else -> "Выкл"
-                            }
-                            AnimatedContent(
-                                targetState = label,
-                                transitionSpec = { fadeIn(tween(180)).togetherWith(fadeOut(tween(120))) },
-                                label = "statusPillText"
-                            ) { txt ->
-                                Text(
-                                    text = txt,
-                                    color = when {
-                                        isConnecting -> Glass.Orange
-                                        isRunning && isTgOnlyUi -> Glass.Telegram
-                                        isRunning -> Glass.Green
-                                        else -> Glass.Secondary
-                                    },
-                                    fontSize = 12.sp,
-                                    lineHeight = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    style = Glass.CompactTextStyle
-                                )
-                            }
                         }
-                    }
+                    )
                 }
                 Box(
                     modifier = Modifier
@@ -905,9 +964,11 @@ fun MainAppScreen(
                         contentPadding = screenPadding,
                         onChangeOperationMode = { changeOperationMode(it) },
                         onTogglePower = {
-                            if (isRunning) {
+                            if (isRunning || isConnecting) {
+                                optimisticConnecting = false
                                 onToggleService(false, displayMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                             } else {
+                                optimisticConnecting = true
                                 onToggleService(true, selectedMode, selectedStrategyName, proxyPort, secretHex, customArgs)
                             }
                         },
@@ -960,6 +1021,7 @@ fun MainAppScreen(
                         settings = settings,
                         settingsVersion = settingsVersion,
                         operationMode = displayMode,
+                        appThemeMode = appThemeMode,
                         isRunning = isRunning,
                         isTelegramOnly = isTgOnlyUi,
                         hasLogErrors = hasLogErrors,
@@ -969,6 +1031,7 @@ fun MainAppScreen(
                         entryFocusRequester = settingsFocusRequester,
                         railFocusRequester = if (layout.isWide) railFocusRequester else null,
                         onChangeOperationMode = { changeOperationMode(it) },
+                        onOpenTheme = { showThemeDialog = true },
                         onBypassLanChanged = {
                             settingsVersion++
                             if (isRunning && activeServiceMode == OperationMode.FULL_VPN) {
@@ -996,13 +1059,26 @@ fun MainAppScreen(
 
                 if (layout.isWide) {
                     TabSlot(2) {
-                        val logs by GoGoVpnService.logFlow.collectAsState()
+                        val tabVisible = LocalUiForeground.current
+                        val logs = if (tabVisible) {
+                            GoGoVpnService.logFlow.collectAsState().value
+                        } else {
+                            emptyList()
+                        }
                         val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
+                        val diagHistory by rememberCoreV2TelemetryHistory(isRunning = isRunning)
+                        val dnsShort = remember(settingsVersion) { settings.dnsMode.shortTitle }
+                        val mtuShort = remember(settingsVersion) { "${settings.vpnMtu} B" }
                         DiagnosticsTab(
                             logs = logs,
                             telemetry = diagTelemetry,
+                            history = diagHistory,
                             isRunning = isRunning,
                             isTelegramOnly = isTgOnlyUi,
+                            activeStrategyTitle = activeTitle,
+                            dnsLabel = dnsShort,
+                            mtuLabel = mtuShort,
+                            proxyPort = proxyPort,
                             uiProfile = layout,
                             contentPadding = screenPadding,
                             embedded = false,
@@ -1167,6 +1243,18 @@ fun MainAppScreen(
             )
         }
 
+        if (showThemeDialog) {
+            ThemeSelectionDialog(
+                settings = settings,
+                currentTheme = appThemeMode,
+                onDismiss = { showThemeDialog = false },
+                onThemeSelected = { newTheme ->
+                    onThemeChanged(newTheme)
+                    settingsVersion++
+                }
+            )
+        }
+
         showSynthesizedDialog?.let { synth ->
             SynthesizedConfigDialog(
                 config = synth,
@@ -1239,4 +1327,117 @@ fun MainAppScreen(
             )
         }
     }
+}
+
+@Composable
+private fun TopBarStatusPill(
+    isRunning: Boolean,
+    isConnecting: Boolean,
+    isTgOnlyUi: Boolean,
+    connectedSinceMs: Long?,
+    isTv: Boolean,
+    onClick: (() -> Unit)?
+) {
+    val uiForeground = LocalUiForeground.current
+    val uptimeSec by produceState(initialValue = 0L, isRunning, connectedSinceMs, uiForeground) {
+        if (isRunning && connectedSinceMs != null) {
+            value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+            if (uiForeground) {
+                while (true) {
+                    delay(1000L)
+                    value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                }
+            }
+        } else {
+            value = 0L
+        }
+    }
+
+    val statusTint by animateColorAsState(
+        targetValue = when {
+            isConnecting -> Glass.Orange.copy(alpha = 0.16f)
+            isRunning && isTgOnlyUi -> Glass.Telegram.copy(alpha = 0.18f)
+            isRunning -> Glass.Green.copy(alpha = 0.16f)
+            else -> Color.White.copy(alpha = 0.05f)
+        },
+        animationSpec = tween(250),
+        label = "statusPillTint"
+    )
+    val accentColor = when {
+        isConnecting -> Glass.Orange
+        isRunning && isTgOnlyUi -> Glass.Telegram
+        isRunning -> Glass.Green
+        else -> Glass.Secondary
+    }
+    val showTimer = isRunning && connectedSinceMs != null
+
+    GlassCard(
+        modifier = Modifier.focusProperties { canFocus = !isTv },
+        onClick = onClick,
+        shape = CircleShape,
+        tint = statusTint,
+        contentPadding = PaddingValues(horizontal = if (showTimer) 11.dp else 12.dp, vertical = 7.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LivePulseDot(
+                isActive = isRunning,
+                isConnecting = isConnecting,
+                activeColor = if (isTgOnlyUi) Glass.Telegram else Glass.Green
+            )
+            Spacer(Modifier.width(6.dp))
+            if (showTimer) {
+                Text(
+                    text = formatCompactTopUptime(uptimeSec),
+                    color = accentColor,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = Glass.CompactTextStyle
+                )
+                Text(
+                    text = " · ",
+                    color = accentColor.copy(alpha = 0.65f),
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = Glass.CompactTextStyle
+                )
+            }
+            val label = when {
+                isConnecting -> "Подключение"
+                isRunning && isTgOnlyUi -> "TG-прокси"
+                isRunning -> "Защищено"
+                else -> "Выкл"
+            }
+            AnimatedContent(
+                targetState = label,
+                transitionSpec = { fadeIn(tween(180)).togetherWith(fadeOut(tween(120))) },
+                label = "statusPillText"
+            ) { txt ->
+                Text(
+                    text = txt,
+                    color = accentColor,
+                    fontSize = if (showTimer) 11.5.sp else 12.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = Glass.CompactTextStyle
+                )
+            }
+        }
+    }
+}
+
+private fun formatCompactTopUptime(sec: Long): String {
+    val h = sec / 3600L
+    val m = (sec % 3600L) / 60L
+    val s = sec % 60L
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%02d:%02d", m, s)
 }

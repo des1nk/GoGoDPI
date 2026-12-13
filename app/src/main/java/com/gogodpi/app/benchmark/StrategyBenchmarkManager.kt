@@ -13,6 +13,7 @@ import com.gogodpi.app.service.GoGoVpnService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -191,6 +192,27 @@ class StrategyBenchmarkManager(private val context: Context? = null) {
         if (clearResults) {
             _testResults.value = emptyMap()
             _customTestResults.value = emptyMap()
+        }
+    }
+
+    /**
+     * Releases background coroutine scope and transient caches when MainActivity is destroyed
+     * so recreated activities never leak CoroutineScope or temporary daemon handles.
+     */
+    fun close() {
+        _isTesting.value = false
+        _isSynthesizing.value = false
+        _testingStrategyKey.value = null
+        resolvedHostCache.clear()
+        resolvedHostPool.clear()
+        if (ownsTemporaryDaemon) {
+            ioScope.launch {
+                runCatching { cleanupOrRestoreDaemon() }
+            }.invokeOnCompletion {
+                ioScope.cancel()
+            }
+        } else {
+            ioScope.cancel()
         }
     }
 

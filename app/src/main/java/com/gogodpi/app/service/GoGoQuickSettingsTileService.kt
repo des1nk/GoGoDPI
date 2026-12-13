@@ -62,7 +62,7 @@ class GoGoQuickSettingsTileService : TileService() {
 
     private fun toggleVpnFromTile() {
         val settings = AppSettingsManager.getInstance(applicationContext)
-        val isRunning = GoGoVpnService.serviceRunning.value
+        val isRunning = GoGoVpnService.serviceRunning.value || GoGoVpnService.serviceConnecting.value
         if (isRunning) {
             // Stop protection/proxy immediately without launching any UI
             val stopIntent = Intent(applicationContext, GoGoVpnService::class.java).apply {
@@ -162,12 +162,18 @@ class GoGoQuickSettingsTileService : TileService() {
 
     private fun syncTileState() {
         val isRunning = GoGoVpnService.serviceRunning.value
+        val isConnecting = GoGoVpnService.serviceConnecting.value
         val activeMode = GoGoVpnService.activeMode.value
         val status = GoGoVpnService.serviceStatus.value
         val connectingText = getString(R.string.status_connecting)
         val settings = AppSettingsManager.getInstance(applicationContext)
 
-        if (!isRunning) {
+        if (isConnecting || (isRunning && status == connectingText)) {
+            applyTileUi(
+                state = Tile.STATE_ACTIVE,
+                subtitle = getString(R.string.qs_tile_connecting)
+            )
+        } else if (!isRunning) {
             applyTileUi(
                 state = Tile.STATE_INACTIVE,
                 subtitle = if (settings.isTelegramOnlyMode) {
@@ -175,11 +181,6 @@ class GoGoQuickSettingsTileService : TileService() {
                 } else {
                     getString(R.string.qs_tile_off)
                 }
-            )
-        } else if (status == connectingText) {
-            applyTileUi(
-                state = Tile.STATE_ACTIVE,
-                subtitle = getString(R.string.qs_tile_connecting)
             )
         } else if (activeMode == OperationMode.TELEGRAM_ONLY) {
             applyTileUi(

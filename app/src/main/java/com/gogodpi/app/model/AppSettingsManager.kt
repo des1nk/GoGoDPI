@@ -53,6 +53,34 @@ enum class OperationMode(
     }
 }
 
+enum class AppThemeMode(
+    val title: String,
+    val shortTitle: String,
+    val subtitle: String
+) {
+    STANDARD(
+        title = "Стандартная",
+        shortTitle = "Стандартная",
+        subtitle = "Deep Obsidian и мягкое ambient-свечение"
+    ),
+    OLED(
+        title = "OLED",
+        shortTitle = "OLED",
+        subtitle = "Чистый чёрный фон #000000 для OLED-экранов"
+    ),
+    NEW_YEAR(
+        title = "Новогодняя",
+        shortTitle = "Новогодняя",
+        subtitle = "Зимняя ночь, мягкий снег и новогодний маскот"
+    );
+
+    companion object {
+        fun fromName(raw: String?): AppThemeMode {
+            return entries.find { it.name.equals(raw, ignoreCase = true) } ?: STANDARD
+        }
+    }
+}
+
 enum class DnsMode(
     val title: String,
     val shortTitle: String,
@@ -144,6 +172,7 @@ class AppSettingsManager private constructor(private val context: Context) {
         private const val KEY_BYPASS_LAN = "bypass_lan_subnets"
         private const val KEY_YOUTUBE_WS = "youtube_ws_enabled"
         private const val KEY_OPERATION_MODE = "operation_mode"
+        private const val KEY_APP_THEME = "app_theme_mode"
 
         @Volatile
         private var instance: AppSettingsManager? = null
@@ -198,6 +227,10 @@ class AppSettingsManager private constructor(private val context: Context) {
         }
         set(value) = prefs.edit().putString(KEY_DNS_MODE, value.name).apply()
 
+    var appThemeMode: AppThemeMode
+        get() = AppThemeMode.fromName(prefs.getString(KEY_APP_THEME, AppThemeMode.STANDARD.name))
+        set(value) = prefs.edit().putString(KEY_APP_THEME, value.name).apply()
+
     var watchdogEnabled: Boolean
         get() = prefs.getBoolean(KEY_WATCHDOG_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_WATCHDOG_ENABLED, value).apply()
@@ -237,6 +270,26 @@ class AppSettingsManager private constructor(private val context: Context) {
 
     val isTelegramOnlyMode: Boolean
         get() = operationMode == OperationMode.TELEGRAM_ONLY
+
+    /**
+     * Atomically persists all service launch parameters in a single SharedPreferences transaction
+     * so starting protection never queues multiple editor commits on the UI thread.
+     */
+    fun saveLaunchConfig(
+        mode: OperationMode,
+        strategyName: String,
+        port: Int,
+        secret: String,
+        args: String
+    ) {
+        prefs.edit()
+            .putString(KEY_OPERATION_MODE, mode.name)
+            .putString(KEY_SELECTED_STRATEGY, strategyName)
+            .putInt(KEY_PROXY_PORT, port)
+            .putString(KEY_SECRET_HEX, secret)
+            .putString(KEY_CUSTOM_ARGS, args)
+            .apply()
+    }
 
     /**
      * Resolves both built-in [DpiStrategy] presets (including legacy IDs) and user-created

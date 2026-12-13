@@ -35,6 +35,17 @@ class GoGoDpiUnitTest {
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("gogodpi_settings", Context.MODE_PRIVATE).edit().clear().commit()
         settings = AppSettingsManager.getInstance(context)
+        // Reset singleton-backed fields so tests stay 100% isolated across Robolectric contexts
+        settings.operationMode = com.gogodpi.app.model.OperationMode.FULL_VPN
+        settings.appThemeMode = com.gogodpi.app.model.AppThemeMode.STANDARD
+        settings.selectedStrategyName = DpiStrategy.BYEDPI_DEFAULT.name
+        settings.customArgs = ""
+        settings.proxyPort = 1443
+        settings.secretHex = AppSettingsManager.DEFAULT_MTPROTO_SECRET
+        settings.dnsMode = DnsMode.GOOGLE
+        settings.bypassLan = true
+        settings.youtubeWsEnabled = true
+        settings.setSplitTunnelingApps(emptySet())
     }
 
     @Test
@@ -345,6 +356,76 @@ class GoGoDpiUnitTest {
         assertEquals(
             settings.proxyPort,
             startIntent.getIntExtra(com.gogodpi.app.service.GoGoVpnService.EXTRA_PORT, -1)
+        )
+    }
+
+    @Test
+    fun appThemeModePersistenceAndFallbackWork() {
+        assertEquals(com.gogodpi.app.model.AppThemeMode.STANDARD, settings.appThemeMode)
+        assertEquals(
+            com.gogodpi.app.model.AppThemeMode.STANDARD,
+            com.gogodpi.app.model.AppThemeMode.fromName("INVALID_THEME")
+        )
+        assertEquals(
+            com.gogodpi.app.model.AppThemeMode.NEW_YEAR,
+            com.gogodpi.app.model.AppThemeMode.fromName("new_year")
+        )
+
+        settings.appThemeMode = com.gogodpi.app.model.AppThemeMode.OLED
+        assertEquals(com.gogodpi.app.model.AppThemeMode.OLED, settings.appThemeMode)
+
+        settings.appThemeMode = com.gogodpi.app.model.AppThemeMode.NEW_YEAR
+        assertEquals(com.gogodpi.app.model.AppThemeMode.NEW_YEAR, settings.appThemeMode)
+    }
+
+    @Test
+    fun batchLaunchConfigAndTelemetryHistoryCapWork() {
+        settings.saveLaunchConfig(
+            mode = com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY,
+            strategyName = DpiStrategy.TV_ULTRA.name,
+            port = 2443,
+            secret = "dd11223344556677889900aabbccddeeff",
+            args = "wssize=4096"
+        )
+        assertEquals(com.gogodpi.app.model.OperationMode.TELEGRAM_ONLY, settings.operationMode)
+        assertEquals(DpiStrategy.TV_ULTRA.name, settings.selectedStrategyName)
+        assertEquals(2443, settings.proxyPort)
+        assertEquals("dd11223344556677889900aabbccddeeff", settings.secretHex)
+        assertEquals("wssize=4096", settings.customArgs)
+
+        assertFalse(com.gogodpi.app.service.GoGoVpnService.serviceConnecting.value)
+        assertEquals(20, com.gogodpi.app.ui.CoreV2TelemetryHistory.MAX_SAMPLES)
+    }
+
+    @Test
+    fun tvLauncherControlServiceAndReceiverAreDeclaredAndExported() {
+        val actions = listOf(
+            com.gogodpi.app.service.GoGoControlService.ACTION_TOGGLE,
+            com.gogodpi.app.service.GoGoControlService.ACTION_START,
+            com.gogodpi.app.service.GoGoControlService.ACTION_STOP
+        )
+        for (action in actions) {
+            val svcIntent = android.content.Intent(action).setPackage(context.packageName)
+            val svcResolved = context.packageManager.queryIntentServices(svcIntent, 0)
+            assertTrue("GoGoControlService must resolve $action", svcResolved.isNotEmpty())
+            assertEquals(
+                com.gogodpi.app.service.GoGoControlService::class.java.name,
+                svcResolved.first().serviceInfo.name
+            )
+            assertTrue("GoGoControlService must be exported", svcResolved.first().serviceInfo.exported)
+
+            val rcvIntent = android.content.Intent(action).setPackage(context.packageName)
+            val rcvResolved = context.packageManager.queryBroadcastReceivers(rcvIntent, 0)
+            assertTrue("GoGoToggleReceiver must resolve $action", rcvResolved.isNotEmpty())
+            assertEquals(
+                com.gogodpi.app.receiver.GoGoToggleReceiver::class.java.name,
+                rcvResolved.first().activityInfo.name
+            )
+            assertTrue("GoGoToggleReceiver must be exported", rcvResolved.first().activityInfo.exported)
+        }
+        assertEquals(
+            "com.gogodpi.app.EXTRA_AUTO_FINISH_AFTER_TILE_START",
+            MainActivity.EXTRA_AUTO_FINISH_AFTER_TILE_START
         )
     }
 }

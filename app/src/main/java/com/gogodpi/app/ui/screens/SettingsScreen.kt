@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Shield
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gogodpi.app.R
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.AppThemeMode
 import com.gogodpi.app.model.OperationMode
 import com.gogodpi.app.service.GoGoVpnService
 import com.gogodpi.app.ui.AppLayoutProfile
@@ -71,6 +73,7 @@ import com.gogodpi.app.ui.GlassGroup
 import com.gogodpi.app.ui.GlassListRow
 import com.gogodpi.app.ui.GlassSwitch
 import com.gogodpi.app.ui.rememberCoreV2Telemetry
+import com.gogodpi.app.ui.rememberCoreV2TelemetryHistory
 
 private data class SettingsCategoryMeta(
     val id: Int,
@@ -83,7 +86,7 @@ private val SettingsCategories = listOf(
     SettingsCategoryMeta(0, "Общие", "Общие", "Режим, автостарт, фон"),
     SettingsCategoryMeta(1, "Сеть и защита", "Сеть", "DNS, MTU, LAN, туннель"),
     SettingsCategoryMeta(2, "Монитор", "Монитор", "Телеметрия и логи Core v2"),
-    SettingsCategoryMeta(3, "О приложении", "Инфо", "Версия, обновления, прокси")
+    SettingsCategoryMeta(3, "О приложении", "Инфо", "Темы, версия, обновления")
 )
 
 @Composable
@@ -91,6 +94,7 @@ fun SettingsTab(
     settings: AppSettingsManager,
     settingsVersion: Int,
     operationMode: OperationMode,
+    appThemeMode: AppThemeMode,
     isRunning: Boolean,
     isTelegramOnly: Boolean,
     hasLogErrors: Boolean,
@@ -100,6 +104,7 @@ fun SettingsTab(
     entryFocusRequester: FocusRequester? = null,
     railFocusRequester: FocusRequester? = null,
     onChangeOperationMode: (OperationMode) -> Unit,
+    onOpenTheme: () -> Unit,
     onBypassLanChanged: (Boolean) -> Unit,
     onYoutubeWsChanged: (Boolean) -> Unit,
     onOpenDns: () -> Unit,
@@ -343,9 +348,27 @@ fun SettingsTab(
 
                     GlassGroup {
                         GlassListRow(
+                            title = "Темы",
+                            subtitle = appThemeMode.subtitle,
+                            modifier = firstMod,
+                            icon = Icons.Default.Palette,
+                            iconColor = when (appThemeMode) {
+                                AppThemeMode.STANDARD -> Glass.Indigo
+                                AppThemeMode.OLED -> Glass.Cyan
+                                AppThemeMode.NEW_YEAR -> Glass.Red
+                            },
+                            value = appThemeMode.shortTitle,
+                            valueColor = when (appThemeMode) {
+                                AppThemeMode.STANDARD -> Glass.Secondary
+                                AppThemeMode.OLED -> Glass.Cyan
+                                AppThemeMode.NEW_YEAR -> Glass.Orange
+                            },
+                            onClick = onOpenTheme
+                        )
+                        GlassDivider()
+                        GlassListRow(
                             title = "Проверить обновления",
                             subtitle = "Сверка с последним релизом на GitHub",
-                            modifier = firstMod,
                             icon = Icons.Default.SystemUpdate,
                             iconColor = Glass.Green,
                             value = appVersion,
@@ -378,11 +401,20 @@ fun SettingsTab(
     fun MonitorCategoryContent(firstItemFocus: FocusRequester?) {
         val logs by GoGoVpnService.logFlow.collectAsState()
         val diagTelemetry by rememberCoreV2Telemetry(isRunning = isRunning)
+        val diagHistory by rememberCoreV2TelemetryHistory(isRunning = isRunning)
+        val stratTitle = remember(settingsVersion) {
+            settings.resolveStrategy(settings.selectedStrategyName, settings.customArgs).first
+        }
         DiagnosticsTab(
             logs = logs,
             telemetry = diagTelemetry,
+            history = diagHistory,
             isRunning = isRunning,
             isTelegramOnly = isTelegramOnly,
+            activeStrategyTitle = stratTitle,
+            dnsLabel = dnsTitle,
+            mtuLabel = mtuVal,
+            proxyPort = settings.proxyPort,
             uiProfile = uiProfile,
             contentPadding = PaddingValues(0.dp),
             embedded = true,
@@ -411,7 +443,8 @@ fun SettingsTab(
                 Column(
                     modifier = Modifier
                         .weight(0.34f)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     visibleCategories.forEachIndexed { idx, cat ->
@@ -506,7 +539,8 @@ fun SettingsTab(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .verticalScroll(rememberScrollState()),
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 4.dp, vertical = 4.dp),
                                         verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
                                         CategoryContent(activeCategoryId, rightPaneFocus)

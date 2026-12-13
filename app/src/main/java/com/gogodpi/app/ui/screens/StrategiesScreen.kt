@@ -220,7 +220,8 @@ fun StrategyTab(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ObsidianFilters.forEachIndexed { idx, filter ->
@@ -243,6 +244,7 @@ fun StrategyTab(
                     }
                     Spacer(Modifier.width(10.dp))
                     Row(
+                        modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -377,7 +379,7 @@ fun StrategyTab(
                             .weight(0.44f)
                             .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(vertical = 2.dp, horizontal = 2.dp)
+                        contentPadding = PaddingValues(vertical = 6.dp, horizontal = 6.dp)
                     ) {
                         if (selectedFilter == "Мои") {
                             item(key = "create_custom") {

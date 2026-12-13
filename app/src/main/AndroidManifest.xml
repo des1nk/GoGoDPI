@@ -102,6 +102,28 @@
             </intent-filter>
         </receiver>
 
+        <service
+            android:name=".service.GoGoControlService"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.gogodpi.app.ACTION_TOGGLE" />
+                <action android:name="com.gogodpi.app.ACTION_START" />
+                <action android:name="com.gogodpi.app.ACTION_STOP" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".receiver.GoGoToggleReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.gogodpi.app.ACTION_TOGGLE" />
+                <action android:name="com.gogodpi.app.ACTION_START" />
+                <action android:name="com.gogodpi.app.ACTION_STOP" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>

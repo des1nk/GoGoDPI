@@ -48,14 +48,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
@@ -106,6 +109,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.gogodpi.app.benchmark.CustomSynthesizedConfig
 import com.gogodpi.app.benchmark.SmartOptimizationResult
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.AppThemeMode
 import com.gogodpi.app.model.DnsMode
 import com.gogodpi.app.model.UserCustomStrategy
 import com.gogodpi.app.update.AppUpdateManager
@@ -325,6 +329,7 @@ fun TargetSelectionDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             items(targets, key = { it.id }) { target ->
@@ -521,6 +526,7 @@ fun DnsSelectionDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(DnsMode.entries, key = { it.name }) { mode ->
@@ -731,6 +737,7 @@ fun SplitTunnelingDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(filteredApps, key = { it.second }) { (appName, pkgName) ->
@@ -814,7 +821,11 @@ fun WatchdogDialog(
             )
         }
     ) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+        ) {
             Text(
                 text = "Проверяет доступность прокси и автоматически меняет стратегию при 3 сбоях без разрыва VPN-туннеля.",
                 color = Glass.Secondary,
@@ -925,6 +936,7 @@ fun MtuSelectionDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(options, key = { it.first }) { (mtu, title, desc) ->
@@ -1216,26 +1228,30 @@ fun SmartOptimizationProgressDialog(
         label = "optStageAccent"
     )
 
-    // Lightweight GPU orbital rotation & subtle glow pulse (zero per-frame Brush allocations)
-    val infinite = rememberInfiniteTransition(label = "optOrbit")
-    val orbitAngle by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orbitAngle"
-    )
-    val glowPulse by infinite.animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glowPulse"
-    )
+    // Lightweight GPU orbital rotation & subtle glow pulse (0 recompositions per frame!)
+    val uiForeground = LocalUiForeground.current
+    val orbitAngleState = if (uiForeground) {
+        rememberInfiniteTransition(label = "optOrbit").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "orbitAngle"
+        )
+    } else null
+    val glowPulseState = if (uiForeground) {
+        rememberInfiniteTransition(label = "optGlow").animateFloat(
+            initialValue = 0.72f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "glowPulse"
+        )
+    } else null
 
     val stepsMeta = remember {
         listOf(
@@ -1311,10 +1327,12 @@ fun SmartOptimizationProgressDialog(
                             val scannerStroke = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
 
                             onDrawBehind {
+                                val gp = glowPulseState?.value ?: 0.86f
+                                val oa = orbitAngleState?.value ?: 0f
                                 // Ambient breathing core glow
                                 drawCircle(
                                     brush = haloBrush,
-                                    radius = size.minDimension * 0.52f * glowPulse,
+                                    radius = size.minDimension * 0.52f * gp,
                                     center = center
                                 )
                                 // Base circular glass track
@@ -1341,7 +1359,7 @@ fun SmartOptimizationProgressDialog(
                                     )
                                 }
                                 // Crisp orbital radar scanner highlight
-                                rotate(degrees = orbitAngle, pivot = center) {
+                                rotate(degrees = oa, pivot = center) {
                                     drawArc(
                                         brush = scannerBrush,
                                         startAngle = 0f,
@@ -2117,6 +2135,146 @@ fun AppUpdateDialog(
                         fontSize = 13.sp,
                         lineHeight = 19.sp
                     )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Theme Selection Dialog (Standard / OLED / New Year)
+// ─────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun ThemeSelectionDialog(
+    settings: AppSettingsManager,
+    currentTheme: AppThemeMode,
+    onDismiss: () -> Unit,
+    onThemeSelected: (AppThemeMode) -> Unit
+) {
+    var selectedTheme by remember(currentTheme) { mutableStateOf(currentTheme) }
+
+    GlassModalSheet(
+        title = "Темы",
+        subtitle = "Оформление интерфейса и стиль маскота",
+        icon = Icons.Default.Palette,
+        iconColor = when (selectedTheme) {
+            AppThemeMode.STANDARD -> Glass.Indigo
+            AppThemeMode.OLED -> Glass.Cyan
+            AppThemeMode.NEW_YEAR -> Glass.Red
+        },
+        onDismiss = onDismiss,
+        footer = {
+            GlassButton(
+                text = "Готово",
+                accent = Glass.Green,
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AppThemeMode.entries.forEach { mode ->
+                val isSelected = selectedTheme == mode
+                val accent = when (mode) {
+                    AppThemeMode.STANDARD -> Glass.Indigo
+                    AppThemeMode.OLED -> Glass.Cyan
+                    AppThemeMode.NEW_YEAR -> Glass.Red
+                }
+                val rowTint by animateColorAsState(
+                    targetValue = if (isSelected) accent.copy(alpha = 0.16f) else Color.Transparent,
+                    animationSpec = tween(200),
+                    label = "themeRowTint"
+                )
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        selectedTheme = mode
+                        settings.appThemeMode = mode
+                        onThemeSelected(mode)
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    tint = rowTint,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GlassRadioMark(selected = isSelected, accent = accent)
+                        Spacer(Modifier.width(12.dp))
+                        // Theme mini visual swatch
+                        val swatchBg = when (mode) {
+                            AppThemeMode.STANDARD -> Brush.linearGradient(listOf(Color(0xFF0E182D), Color(0xFF1E2B4F)))
+                            AppThemeMode.OLED -> Brush.linearGradient(listOf(Color(0xFF000000), Color(0xFF0A0E17)))
+                            AppThemeMode.NEW_YEAR -> Brush.linearGradient(listOf(Color(0xFF142442), Color(0xFF7F1D1D)))
+                        }
+                        val swatchIcon = when (mode) {
+                            AppThemeMode.STANDARD -> Icons.Default.AutoAwesome
+                            AppThemeMode.OLED -> Icons.Default.DarkMode
+                            AppThemeMode.NEW_YEAR -> Icons.Default.AcUnit
+                        }
+                        val swatchIconTint = when (mode) {
+                            AppThemeMode.STANDARD -> Color(0xFFA5B4FC)
+                            AppThemeMode.OLED -> Glass.Cyan
+                            AppThemeMode.NEW_YEAR -> Color(0xFFFDE68A)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(swatchBg)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) accent.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = swatchIcon,
+                                contentDescription = null,
+                                tint = swatchIconTint,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = mode.title,
+                                    color = Glass.Label,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 18.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = Glass.CompactTextStyle
+                                )
+                                if (mode == AppThemeMode.NEW_YEAR) {
+                                    GlassBadge("Маскот", Glass.Orange)
+                                }
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = mode.subtitle,
+                                color = Glass.Secondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                style = Glass.CompactTextStyle
+                            )
+                        }
+                    }
                 }
             }
         }

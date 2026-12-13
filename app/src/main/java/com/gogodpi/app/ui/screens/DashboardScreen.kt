@@ -70,17 +70,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -99,6 +104,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gogodpi.app.model.AppSettingsManager
+import com.gogodpi.app.model.AppThemeMode
 import com.gogodpi.app.model.OperationMode
 import com.gogodpi.app.ui.AppLayoutProfile
 import com.gogodpi.app.ui.ChihuahuaMascot
@@ -111,8 +117,10 @@ import com.gogodpi.app.ui.GlassIconBadge
 import com.gogodpi.app.ui.GlassProgressBar
 import com.gogodpi.app.ui.GlassSegmentedControl
 import com.gogodpi.app.ui.LivePulseDot
+import com.gogodpi.app.ui.LocalAppTheme
 import com.gogodpi.app.ui.LocalUiForeground
 import com.gogodpi.app.ui.SonarPulseRings
+import com.gogodpi.app.ui.drawInsetOutlineStroke
 import com.gogodpi.app.ui.rememberCoreV2Telemetry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -403,7 +411,6 @@ fun DashboardTab(
                 item(key = "telegram_proxy") {
                     TelegramProxyHeroCard(
                         isRunning = isRunning,
-                        proxyPort = proxyPort,
                         onClick = onOpenTelegramProxy,
                         compact = true,
                         modifier = Modifier.fillMaxWidth()
@@ -433,12 +440,9 @@ private fun ObsidianHeroCard(
     onOpenConnectionDetails: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val accent by animateColorAsState(
-        Glass.stateColor(isRunning, isConnecting, isTelegramOnly),
-        tween(420),
-        label = "heroAccent"
-    )
-    val tintColor = if (isRunning || isConnecting) accent.copy(alpha = 0.06f) else Color.Unspecified
+    // Discrete target accent keeps ObsidianHeroCard from recomposing 26x during color transitions
+    val targetAccent = Glass.stateColor(isRunning, isConnecting, isTelegramOnly)
+    val tintColor = if (isRunning || isConnecting) targetAccent.copy(alpha = 0.06f) else Color.Unspecified
     val dotActiveColor = if (isTelegramOnly) Glass.Telegram else Glass.Green
 
     GlassCard(
@@ -477,7 +481,7 @@ private fun ObsidianHeroCard(
                             isTelegramOnly -> "РЕЖИМ TELEGRAM"
                             else -> "ОЖИДАНИЕ ЗАПУСКА"
                         },
-                        color = if (isRunning || isConnecting) accent else Glass.Secondary,
+                        color = if (isRunning || isConnecting) targetAccent else Glass.Secondary,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -590,11 +594,15 @@ private fun UptimeBadgeText(
     isRunning: Boolean,
     connectedSinceMs: Long?
 ) {
-    val uptimeSec by produceState(initialValue = 0L, isRunning, connectedSinceMs) {
+    val uiForeground = LocalUiForeground.current
+    val uptimeSec by produceState(initialValue = 0L, isRunning, connectedSinceMs, uiForeground) {
         if (isRunning && connectedSinceMs != null) {
-            while (true) {
-                value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
-                delay(1000L)
+            value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+            if (uiForeground) {
+                while (true) {
+                    delay(1000L)
+                    value = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                }
             }
         } else {
             value = 0L
@@ -879,6 +887,8 @@ private fun ServiceTrafficLightsRow(
     }
 }
 
+private val TrafficPillShape = RoundedCornerShape(14.dp)
+
 @Composable
 private fun ServiceTrafficPill(
     name: String,
@@ -887,12 +897,11 @@ private fun ServiceTrafficPill(
     onlineColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val pillShape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
-            .clip(pillShape)
+            .clip(TrafficPillShape)
             .background(Glass.SurfaceRecessed)
-            .border(1.dp, Color.White.copy(alpha = 0.08f), pillShape)
+            .border(1.dp, Color.White.copy(alpha = 0.08f), TrafficPillShape)
             .padding(horizontal = 10.dp, vertical = 9.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -937,13 +946,6 @@ private fun VerticalTrafficLightRow(
     isOnline: Boolean,
     onlineColor: Color
 ) {
-    val compactTextStyle = TextStyle(
-        platformStyle = PlatformTextStyle(includeFontPadding = false),
-        lineHeightStyle = LineHeightStyle(
-            alignment = LineHeightStyle.Alignment.Center,
-            trim = LineHeightStyle.Trim.Both
-        )
-    )
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -963,7 +965,7 @@ private fun VerticalTrafficLightRow(
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            style = compactTextStyle,
+            style = Glass.CompactTextStyle,
             modifier = Modifier.weight(1f)
         )
         Spacer(Modifier.width(4.dp))
@@ -975,10 +977,13 @@ private fun VerticalTrafficLightRow(
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             softWrap = false,
-            style = compactTextStyle
+            style = Glass.CompactTextStyle
         )
     }
 }
+
+private val OrbOuterShape = RoundedCornerShape(percent = 28)
+private val OrbInnerShape = RoundedCornerShape(percent = 27)
 
 @Composable
 private fun ObsidianPowerMascotOrb(
@@ -991,12 +996,18 @@ private fun ObsidianPowerMascotOrb(
     onClick: () -> Unit
 ) {
     val live = isRunning || isConnecting
-    val accent by animateColorAsState(
-        Glass.stateColor(isRunning, isConnecting, isTelegramOnly),
-        tween(420),
+    val themeMode = LocalAppTheme.current
+    val targetAccent = Glass.stateColor(isRunning, isConnecting, isTelegramOnly)
+    val accentState = animateColorAsState(
+        targetValue = targetAccent,
+        animationSpec = tween(420, easing = FastOutSlowInEasing),
         label = "orbAccent"
     )
-    val glowState = animateFloatAsState(if (live) 1f else 0f, tween(450), label = "orbGlow")
+    val glowState = animateFloatAsState(
+        targetValue = if (live) 1f else 0f,
+        animationSpec = tween(420, easing = FastOutSlowInEasing),
+        label = "orbGlow"
+    )
 
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -1009,36 +1020,30 @@ private fun ObsidianPowerMascotOrb(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    var earWiggle by remember { mutableFloatStateOf(0f) }
-    val wiggleAnim by animateFloatAsState(
-        targetValue = earWiggle,
-        animationSpec = spring(dampingRatio = 0.35f, stiffness = Spring.StiffnessMedium),
-        label = "earWiggle"
-    )
-
-    // Celebratory burst shockwave + mascot jump when protection finishes connecting
-    var wasRunning by remember { mutableStateOf(isRunning) }
+    // Pure GPU-driven motion animatables — zero recompositions per frame!
+    val earWiggleAnim = remember { Animatable(0f) }
+    val tapImpulse = remember { Animatable(0f) }
+    val clickKickScale = remember { Animatable(1f) }
     val burstProgress = remember { Animatable(0f) }
     val jumpVal = remember { Animatable(0f) }
+    var wasRunning by remember { mutableStateOf(isRunning) }
 
     LaunchedEffect(isRunning) {
         if (!wasRunning && isRunning) {
             launch {
                 burstProgress.snapTo(0f)
-                burstProgress.animateTo(1f, tween(650, easing = FastOutSlowInEasing))
+                burstProgress.animateTo(1f, tween(620, easing = FastOutSlowInEasing))
                 burstProgress.snapTo(0f)
             }
             launch {
                 jumpVal.snapTo(0f)
-                jumpVal.animateTo(1f, tween(210, easing = FastOutSlowInEasing))
-                jumpVal.animateTo(0f, tween(400, easing = FastOutSlowInEasing))
+                jumpVal.animateTo(1f, tween(200, easing = FastOutSlowInEasing))
+                jumpVal.animateTo(0f, tween(380, easing = FastOutSlowInEasing))
             }
             launch {
-                earWiggle = 1f
-                delay(160)
-                earWiggle = -0.6f
-                delay(160)
-                earWiggle = 0f
+                earWiggleAnim.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = Spring.StiffnessMedium))
+                earWiggleAnim.animateTo(-0.55f, spring(dampingRatio = 0.48f, stiffness = Spring.StiffnessMedium))
+                earWiggleAnim.animateTo(0f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow))
             }
         }
         wasRunning = isRunning
@@ -1058,12 +1063,17 @@ private fun ObsidianPowerMascotOrb(
 
     val uiForeground = LocalUiForeground.current
     val spinActive = isConnecting && uiForeground
+    val spinVisibilityState = animateFloatAsState(
+        targetValue = if (spinActive) 1f else 0f,
+        animationSpec = tween(durationMillis = if (spinActive) 220 else 320, easing = FastOutSlowInEasing),
+        label = "spinVis"
+    )
 
     val breathState = if (spinActive) {
         rememberInfiniteTransition(label = "orbBreathe").animateFloat(
-            initialValue = 0.98f,
-            targetValue = 1.02f,
-            animationSpec = infiniteRepeatable(tween(750, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+            initialValue = 0.985f,
+            targetValue = 1.024f,
+            animationSpec = infiniteRepeatable(tween(720, easing = FastOutSlowInEasing), RepeatMode.Reverse),
             label = "breath"
         )
     } else null
@@ -1072,38 +1082,44 @@ private fun ObsidianPowerMascotOrb(
         rememberInfiniteTransition(label = "orbSpin").animateFloat(
             initialValue = 0f,
             targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
+            animationSpec = infiniteRepeatable(tween(1350, easing = LinearEasing), RepeatMode.Restart),
             label = "spinPhase"
         )
     } else null
 
-    val outerShape = remember { RoundedCornerShape(percent = 28) }
-    val innerShape = remember { RoundedCornerShape(percent = 27) }
-    val focusShape = remember { RoundedCornerShape(percent = 30) }
     val bezelSize = orbSize + 10.dp
     val stageSize = orbSize + 28.dp
 
     fun triggerClick() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        // Instant 60fps tactile impulse & spring rebound before any service Binder IPC begins
         scope.launch {
-            earWiggle = 1f
-            delay(150)
-            earWiggle = -0.55f
-            delay(150)
-            earWiggle = 0f
+            launch {
+                clickKickScale.snapTo(0.935f)
+                clickKickScale.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium))
+            }
+            launch {
+                tapImpulse.snapTo(0f)
+                tapImpulse.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+                tapImpulse.snapTo(0f)
+            }
+            launch {
+                earWiggleAnim.animateTo(0.9f, spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessMedium))
+                earWiggleAnim.animateTo(-0.45f, spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium))
+                earWiggleAnim.animateTo(0f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow))
+            }
         }
         onClick()
     }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.size(stageSize), contentAlignment = Alignment.Center) {
-            // Layer 1: Soft Ambient Radial Glow
+            // Layer 1: Soft Ambient Radial Glow + Instant Tap Impulse + Celebratory Shockwave (0 recompositions!)
             Box(
                 Modifier
                     .size(stageSize)
-                    .graphicsLayer { alpha = (if (focused) 0.50f else 0.24f) + glowState.value * 0.72f }
                     .drawWithCache {
-                        val haloColor = if (!live && isTelegramOnly) Glass.Telegram else accent
+                        val haloColor = if (!live && isTelegramOnly) Glass.Telegram else targetAccent
                         val halo = Brush.radialGradient(
                             listOf(
                                 haloColor.copy(alpha = 0.36f),
@@ -1118,63 +1134,103 @@ private fun ObsidianPowerMascotOrb(
                                 Color.Transparent
                             )
                         )
+                        val burstColor = if (isTelegramOnly) Glass.Telegram else Glass.Green
+                        val impulseColor = if (isTelegramOnly) Glass.Telegram else Glass.Cyan
+                        val bezelPx = bezelSize.toPx()
+                        val bezelOffset = Offset((size.width - bezelPx) / 2f, (size.height - bezelPx) / 2f)
+                        val bezelOutline = OrbOuterShape.createOutline(Size(bezelPx, bezelPx), layoutDirection, this)
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val impulseStroke = Stroke(width = 2.4.dp.toPx())
+                        val burstStrokeMax = 3.2.dp.toPx()
+
                         onDrawBehind {
-                            drawCircle(halo)
                             val fa = focusAlphaState.value
+                            val g = glowState.value
+                            val haloAlpha = ((if (fa > 0.5f) 0.50f else 0.24f) + g * 0.72f).coerceIn(0f, 1f)
+                            drawCircle(halo, alpha = haloAlpha)
                             if (fa > 0.01f) {
                                 drawCircle(focusAura, alpha = fa)
+                            }
+                            // Instant tactile light-ring impulse right on click (smooth regardless of service latency)
+                            val tap = tapImpulse.value
+                            if (tap > 0.001f) {
+                                val s = 0.98f + tap * 0.32f
+                                val a = ((1f - tap).pow(1.6f) * 0.65f).coerceIn(0f, 1f)
+                                scale(scale = s, pivot = center) {
+                                    translate(bezelOffset.x, bezelOffset.y) {
+                                        drawOutline(bezelOutline, impulseColor.copy(alpha = a), style = impulseStroke)
+                                    }
+                                }
+                            }
+                            // Celebratory shockwave burst upon confirmed connection
+                            val burst = burstProgress.value
+                            if (burst > 0.001f) {
+                                val s = 0.96f + burst * 0.52f
+                                val a = ((1f - burst).pow(1.5f) * 0.88f).coerceIn(0f, 1f)
+                                scale(scale = s, pivot = center) {
+                                    translate(bezelOffset.x, bezelOffset.y) {
+                                        drawOutline(
+                                            bezelOutline,
+                                            burstColor.copy(alpha = a),
+                                            style = Stroke(width = burstStrokeMax * (1f - burst * 0.45f))
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
             )
 
-            // Layer 2: Matching Squircle Sonar Pulse Rings when active / connecting
+            // Layer 2: Matching Squircle Sonar Pulse Rings (single zero-allocation canvas)
             SonarPulseRings(
                 isActive = isRunning,
                 isConnecting = isConnecting,
                 baseSize = orbSize + 4.dp,
                 activeColor = if (isTelegramOnly) Glass.Telegram else Glass.Green,
-                shape = outerShape
+                shape = OrbOuterShape
             )
 
-            // Layer 3: Celebratory Burst Shockwave Squircle on Connect
-            val burst = burstProgress.value
-            if (burst > 0.001f) {
-                val burstColor = if (isTelegramOnly) Glass.Telegram else Glass.Green
-                Box(
-                    Modifier
-                        .size(bezelSize)
-                        .graphicsLayer {
-                            val s = 0.96f + burst * 0.52f
-                            scaleX = s
-                            scaleY = s
-                            alpha = (1f - burst).pow(1.5f) * 0.88f
-                        }
-                        .border((3.2f * (1f - burst * 0.45f)).dp, burstColor, outerShape)
-                )
-            }
+            // Layer 3: Luminous Outer White Focus Bloom hugging the keycap concentrically (0 gap!)
+            val outerBloomShape = remember(bezelSize) { RoundedCornerShape(bezelSize * 0.28f + 3.dp) }
+            Box(
+                Modifier
+                    .size(bezelSize + 6.dp)
+                    .graphicsLayer {
+                        val fa = focusAlphaState.value
+                        val s = keycapScaleState.value * clickKickScale.value * (breathState?.value ?: 1f)
+                        scaleX = s
+                        scaleY = s
+                        alpha = fa
+                    }
+                    .border(
+                        width = 3.5.dp,
+                        color = Color.White.copy(alpha = 0.26f),
+                        shape = outerBloomShape
+                    )
+            )
 
-            // Layer 4: Luminous Outer White Focus Bloom (matches TV focus language, strictly inside stageSize)
-            val focusAlpha = focusAlphaState.value
-            if (focusAlpha > 0.01f) {
-                Box(
-                    Modifier
-                        .size(bezelSize + 10.dp)
-                        .graphicsLayer {
-                            val s = keycapScaleState.value * (breathState?.value ?: 1f)
-                            scaleX = s
-                            scaleY = s
-                            alpha = focusAlpha
-                        }
-                        .border(
-                            width = 4.dp,
-                            color = Color.White.copy(alpha = 0.28f),
-                            shape = focusShape
+            // Layer 4: Machined Obsidian Deep Glass Squircle Keycap (K3) + M2 Chihuahua Mascot
+            val bezelBgBrush = remember(themeMode) {
+                Brush.verticalGradient(
+                    when (themeMode) {
+                        AppThemeMode.OLED -> listOf(
+                            Color.White.copy(alpha = 0.12f),
+                            Color(0xFF0A0D14),
+                            Color(0xFF000000)
                         )
+                        AppThemeMode.NEW_YEAR -> listOf(
+                            Color(0xFFFDE68A).copy(alpha = 0.22f),
+                            Color(0xFF10203A),
+                            Color(0xFF060C18)
+                        )
+                        AppThemeMode.STANDARD -> listOf(
+                            Color.White.copy(alpha = 0.16f),
+                            Color(0xFF111B30),
+                            Color(0xFF070B14)
+                        )
+                    }
                 )
             }
-
-            // Layer 5: Machined Obsidian Deep Glass Squircle Keycap (K3) + M2 Chihuahua Mascot
             Box(
                 modifier = Modifier
                     .size(bezelSize)
@@ -1188,66 +1244,67 @@ private fun ObsidianPowerMascotOrb(
                         contentDescription = when {
                             isRunning && isTelegramOnly -> "Остановить Telegram-прокси"
                             isRunning -> "Выключить защиту"
+                            isConnecting -> "Подключение…"
                             isTelegramOnly -> "Запустить Telegram-прокси"
                             else -> "Включить защиту"
                         }
                     }
                     .graphicsLayer {
-                        val s = keycapScaleState.value * (breathState?.value ?: 1f)
+                        val s = keycapScaleState.value * clickKickScale.value * (breathState?.value ?: 1f)
                         scaleX = s
                         scaleY = s
                     }
-                    .clip(outerShape)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.White.copy(alpha = 0.16f),
-                                Color(0xFF111B30),
-                                Color(0xFF070B14)
-                            )
-                        )
-                    )
-                    .border(
-                        width = if (live) 2.2.dp else 1.5.dp,
-                        color = if (live) accent.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.22f),
-                        shape = outerShape
-                    )
-                    .then(
-                        if (focusAlpha > 0.01f) {
-                            Modifier.border(
-                                width = 3.2.dp,
-                                color = Color.White.copy(alpha = focusAlpha),
-                                shape = outerShape
-                            )
-                        } else Modifier
-                    )
+                    .clip(OrbOuterShape)
+                    .background(bezelBgBrush)
                     .drawWithCache {
                         val cx = size.width / 2f
                         val cy = size.height / 2f
                         val halfW = size.width / 2f - 2.dp.toPx()
                         val halfH = size.height / 2f - 2.dp.toPx()
-                        val cometCount = 14
-                        val dotRadii = FloatArray(cometCount) { i ->
-                            ((1f - i / 18f) * 2.8.dp.toPx()).coerceAtLeast(1f)
+                        val outerOutline = OrbOuterShape.createOutline(size, layoutDirection, this)
+                        val idleBorderColor = if (themeMode == AppThemeMode.NEW_YEAR) {
+                            Color(0xFFFDE68A).copy(alpha = 0.34f)
+                        } else {
+                            Color.White.copy(alpha = 0.22f)
                         }
+                        val idleBorderStroke = Stroke(width = 1.5.dp.toPx())
+                        val liveBorderStroke = Stroke(width = 2.2.dp.toPx())
+                        val focusBorderStroke = Stroke(width = 3.2.dp.toPx())
+                        val cometCount = 16
+                        val dotRadii = FloatArray(cometCount) { i ->
+                            ((1f - i / 19f) * 3.0.dp.toPx()).coerceAtLeast(1f)
+                        }
+                        val cometTailBase = if (isTelegramOnly) Glass.Telegram else Glass.Orange
                         val dotColors = Array(cometCount) { i ->
-                            val a = ((1f - i / cometCount.toFloat()) * 0.95f).coerceIn(0f, 1f)
-                            if (i < 4) Color.White.copy(alpha = a) else Glass.Orange.copy(alpha = a)
+                            val a = ((1f - i / cometCount.toFloat()) * 0.96f).coerceIn(0f, 1f)
+                            if (i < 4) Color.White.copy(alpha = a) else cometTailBase.copy(alpha = a)
                         }
                         onDrawWithContent {
                             drawContent()
-                            if (spinPhaseState != null) {
+                            val g = glowState.value
+                            val dynAccent = accentState.value
+                            val fa = focusAlphaState.value
+                            // Mathematically inset idle -> live -> focus rim strokes (zero corner clipping!)
+                            drawInsetOutlineStroke(outerOutline, idleBorderColor, idleBorderStroke)
+                            if (g > 0.01f) {
+                                drawInsetOutlineStroke(outerOutline, dynAccent.copy(alpha = 0.88f * g), liveBorderStroke)
+                            }
+                            if (fa > 0.01f) {
+                                drawInsetOutlineStroke(outerOutline, Color.White.copy(alpha = fa), focusBorderStroke)
+                            }
+                            val spinVis = spinVisibilityState.value
+                            if (spinPhaseState != null && spinVis > 0.01f) {
                                 val phase = spinPhaseState.value
                                 val exp = 3.4
                                 for (i in 0 until cometCount) {
-                                    val t = ((phase - i * 0.015f) % 1f + 1f) % 1f
+                                    val t = ((phase - i * 0.014f) % 1f + 1f) % 1f
                                     val angle = t * 2.0 * PI - PI / 2.0
                                     val ca = cos(angle)
                                     val sa = sin(angle)
                                     val px = cx + (sign(ca) * abs(ca).pow(2.0 / exp)).toFloat() * halfW
                                     val py = cy + (sign(sa) * abs(sa).pow(2.0 / exp)).toFloat() * halfH
                                     drawCircle(
-                                        color = dotColors[i],
+                                        color = dotColors[i].copy(alpha = dotColors[i].alpha * spinVis),
                                         radius = dotRadii[i],
                                         center = Offset(px, py)
                                     )
@@ -1262,18 +1319,29 @@ private fun ObsidianPowerMascotOrb(
                     ) { triggerClick() },
                 contentAlignment = Alignment.Center
             ) {
-                // Concave Obsidian Glass Inner Keycap Surface
+                // Concave Obsidian Glass Inner Keycap Surface (0 shader allocations during animations!)
                 Box(
                     modifier = Modifier
                         .size(orbSize)
-                        .clip(innerShape)
+                        .clip(OrbInnerShape)
                         .drawWithCache {
-                            val coreAccent = if (!live && isTelegramOnly) Glass.Telegram else accent
+                            val activeTheme = Glass.activeTheme
+                            val coreAccent = if (!live && isTelegramOnly) Glass.Telegram else targetAccent
+                            val domeMid = when (activeTheme) {
+                                AppThemeMode.OLED -> Color(0xFF07090F).copy(alpha = 0.97f)
+                                AppThemeMode.NEW_YEAR -> Color(0xFF11203B).copy(alpha = 0.95f)
+                                AppThemeMode.STANDARD -> Color(0xFF0E172A).copy(alpha = 0.95f)
+                            }
+                            val domeEdge = when (activeTheme) {
+                                AppThemeMode.OLED -> Color(0xFF000000)
+                                AppThemeMode.NEW_YEAR -> Color(0xFF060B18).copy(alpha = 0.99f)
+                                AppThemeMode.STANDARD -> Color(0xFF060A13).copy(alpha = 0.99f)
+                            }
                             val domeBaseIdle = Brush.radialGradient(
                                 colors = listOf(
-                                    coreAccent.copy(alpha = 0.17f),
-                                    Color(0xFF0E172A).copy(alpha = 0.95f),
-                                    Color(0xFF060A13).copy(alpha = 0.99f)
+                                    coreAccent.copy(alpha = if (activeTheme == AppThemeMode.OLED) 0.12f else 0.17f),
+                                    domeMid,
+                                    domeEdge
                                 ),
                                 center = Offset(size.width * 0.38f, size.height * 0.28f),
                                 radius = size.width * 0.92f
@@ -1288,25 +1356,35 @@ private fun ObsidianPowerMascotOrb(
                             )
                             val glassSheen = Brush.linearGradient(
                                 colors = listOf(
-                                    Color.White.copy(alpha = 0.15f),
+                                    Color.White.copy(alpha = if (activeTheme == AppThemeMode.OLED) 0.10f else 0.15f),
                                     Color.White.copy(alpha = 0.02f),
                                     Color.Transparent
                                 ),
                                 start = Offset.Zero,
                                 end = Offset(size.width * 0.68f, size.height * 0.68f)
                             )
+                            val innerOutline = OrbInnerShape.createOutline(size, layoutDirection, this)
+                            val innerBorderStroke = Stroke(width = 1.1.dp.toPx())
                             val maxPressStroke = 4.5f.dp.toPx()
                             val cornerPx = size.minDimension * 0.27f
-                            val pressCorner = androidx.compose.ui.geometry.CornerRadius(cornerPx, cornerPx)
+                            val pressCorner = CornerRadius(cornerPx, cornerPx)
+                            val snowDotPx = 1.6.dp.toPx()
                             onDrawBehind {
                                 val g = glowState.value
                                 val p = pressProgressState.value
                                 val fa = focusAlphaState.value
+                                val dynAccent = accentState.value
                                 drawRect(domeBaseIdle)
                                 if (g > 0.01f) {
                                     drawRect(domeGlowOverlay, alpha = g)
                                 }
                                 drawRect(glassSheen, alpha = (1f - p * 0.60f).coerceIn(0f, 1f))
+                                if (activeTheme == AppThemeMode.NEW_YEAR) {
+                                    drawCircle(Color(0xFFE0F2FE).copy(alpha = 0.55f), snowDotPx, Offset(size.width * 0.16f, size.height * 0.18f))
+                                    drawCircle(Color(0xFFFDE68A).copy(alpha = 0.58f), snowDotPx * 1.15f, Offset(size.width * 0.84f, size.height * 0.20f))
+                                    drawCircle(Color(0xFFE0F2FE).copy(alpha = 0.42f), snowDotPx * 0.85f, Offset(size.width * 0.22f, size.height * 0.78f))
+                                    drawCircle(Color(0xFFFDE68A).copy(alpha = 0.40f), snowDotPx * 0.90f, Offset(size.width * 0.82f, size.height * 0.72f))
+                                }
                                 if (fa > 0.01f) {
                                     drawRect(Color.White.copy(alpha = 0.085f * fa))
                                 }
@@ -1317,17 +1395,14 @@ private fun ObsidianPowerMascotOrb(
                                         style = Stroke(width = maxPressStroke * p)
                                     )
                                 }
+                                val innerRimColor = when {
+                                    fa > 0.5f -> Color.White.copy(alpha = 0.52f)
+                                    g > 0.02f -> dynAccent.copy(alpha = (0.16f + 0.40f * g).coerceIn(0f, 1f))
+                                    else -> Color.White.copy(alpha = 0.16f)
+                                }
+                                drawInsetOutlineStroke(innerOutline, innerRimColor, innerBorderStroke)
                             }
-                        }
-                        .border(
-                            width = 1.1.dp,
-                            color = when {
-                                focused -> Color.White.copy(alpha = 0.52f)
-                                live -> accent.copy(alpha = 0.56f)
-                                else -> Color.White.copy(alpha = 0.16f)
-                            },
-                            shape = innerShape
-                        ),
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     ChihuahuaMascot(
@@ -1336,7 +1411,7 @@ private fun ObsidianPowerMascotOrb(
                         isTelegramOnly = isTelegramOnly,
                         showCollar = true,
                         size = orbSize * 0.68f,
-                        earWigglePulse = wiggleAnim,
+                        earWiggleProvider = { earWiggleAnim.value },
                         trackAngleProvider = if (spinPhaseState != null) {
                             { (spinPhaseState.value * 2.0 * PI - PI / 2.0).toFloat() }
                         } else null,
@@ -1348,12 +1423,12 @@ private fun ObsidianPowerMascotOrb(
 
         Spacer(Modifier.height(6.dp))
 
-        // Layer 6: Sleek External Action Cue Pill BELOW Squircle (never overlapping!)
+        // Layer 5: Sleek External Action Cue Pill BELOW Squircle (deferred draw color reads!)
         val idleTint = if (isTelegramOnly) Color(0xFF0EA5E9).copy(alpha = 0.16f) else Glass.Indigo.copy(alpha = 0.18f)
-        val pillBg by animateColorAsState(
+        val pillBgState = animateColorAsState(
             targetValue = when {
                 focused -> Color.White.copy(alpha = 0.18f)
-                live -> accent.copy(alpha = 0.16f)
+                live -> targetAccent.copy(alpha = 0.16f)
                 else -> idleTint
             },
             animationSpec = tween(220),
@@ -1361,27 +1436,23 @@ private fun ObsidianPowerMascotOrb(
         )
         val pillBorder = when {
             focused -> Color.White
-            live -> accent.copy(alpha = 0.56f)
+            live -> targetAccent.copy(alpha = 0.56f)
             isTelegramOnly -> Glass.Telegram.copy(alpha = 0.52f)
             else -> Glass.Indigo.copy(alpha = 0.52f)
         }
         val pillBorderWidth = if (focused) 1.6.dp else 1.dp
-        val pillIconTint by animateColorAsState(
-            targetValue = when {
-                focused && !live -> Color.White
-                live -> accent
-                isTelegramOnly -> Glass.Telegram
-                else -> Color(0xFFA5B4FC)
-            },
-            animationSpec = tween(220),
-            label = "pillIconTint"
-        )
+        val pillIconTint = when {
+            focused && !live -> Color.White
+            live -> targetAccent
+            isTelegramOnly -> Glass.Telegram
+            else -> Color(0xFFA5B4FC)
+        }
 
         Row(
             modifier = Modifier
                 .height(26.dp)
                 .clip(CircleShape)
-                .background(pillBg)
+                .drawBehind { drawRect(pillBgState.value) }
                 .border(pillBorderWidth, pillBorder, CircleShape)
                 .focusProperties { canFocus = false }
                 .clickable(
@@ -1411,13 +1482,7 @@ private fun ObsidianPowerMascotOrb(
                 letterSpacing = 0.7.sp,
                 maxLines = 1,
                 softWrap = false,
-                style = TextStyle(
-                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                    lineHeightStyle = LineHeightStyle(
-                        alignment = LineHeightStyle.Alignment.Center,
-                        trim = LineHeightStyle.Trim.Both
-                    )
-                )
+                style = Glass.CompactTextStyle
             )
         }
     }
@@ -1426,7 +1491,6 @@ private fun ObsidianPowerMascotOrb(
 @Composable
 private fun TelegramProxyHeroCard(
     isRunning: Boolean,
-    proxyPort: Int,
     onClick: () -> Unit,
     compact: Boolean = false,
     modifier: Modifier = Modifier
@@ -1457,7 +1521,7 @@ private fun TelegramProxyHeroCard(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = if (isRunning) "MTProto :$proxyPort · тест и запуск" else "Локальный MTProto-прокси",
+                        text = if (isRunning) "MTProto · тест и подключение" else "Локальный MTProto-прокси",
                         color = Glass.Secondary,
                         fontSize = 11.5.sp,
                         lineHeight = 15.sp,
@@ -1467,7 +1531,7 @@ private fun TelegramProxyHeroCard(
                     )
                 }
                 GlassBadge(
-                    text = if (isRunning) ":$proxyPort" else "Открыть",
+                    text = if (isRunning) "Активен" else "Открыть",
                     color = if (isRunning) Glass.Green else Glass.Telegram
                 )
             }
@@ -1483,7 +1547,7 @@ private fun TelegramProxyHeroCard(
                 ) {
                     GlassIconBadge(Icons.AutoMirrored.Filled.Send, Glass.Telegram, size = 44.dp)
                     GlassBadge(
-                        text = if (isRunning) "MTProto :$proxyPort" else "Прокси · DC1–DC5",
+                        text = if (isRunning) "MTProto · Активен" else "Прокси · DC1–DC5",
                         color = if (isRunning) Glass.Green else Glass.Telegram
                     )
                 }
